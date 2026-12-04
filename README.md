@@ -197,7 +197,7 @@ ram-sentinel --config my-test-config.toml --check-config
 5.  **Stay Resident:** The sentinel locks its own memory (`mlockall`), so it isn't swapped out exactly when it has to act. Desktop notifications are sent from a separate thread, so a starved notification daemon can't delay a kill.
 6.  **Kill Until:** By default a RAM/swap/zram kill frees just enough to climb back above the kill threshold. Set `kill_until = "warn_threshold"` to free enough to clear the warning too.
 
-> `ram-sentinel` is heavily inspired by the excellent [`earlyoom`](https://github.com/rfjakob/earlyoom) and the modern [`systemd-oomd`](https://www.freedesktop.org/software/systemd/man/systemd-oomd.service.html), implementing many features I wished they had (like surgical dual-layer targeting and fine grained userspace notification). For a deeper dive into the architectural decisions, see [GEMINI.md](GEMINI.md).
+> `ram-sentinel` is heavily inspired by the excellent [`earlyoom`](https://github.com/rfjakob/earlyoom) and the modern [`systemd-oomd`](https://www.freedesktop.org/software/systemd/man/systemd-oomd.service.html), implementing many features I wished they had (like surgical dual-layer targeting and fine grained userspace notification). For a deeper dive into the architectural decisions, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ### 🚧 Roadmap
 

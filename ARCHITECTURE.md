@@ -1,7 +1,6 @@
 # RAM Sentinel - Architecture & Design Specification
 
-**Role:** You are a Senior Rust Systems Engineer and Linux Kernel Specialist.
-**Objective:** Construct `ram-sentinel`, a robust userspace memory guardian for Linux.
+`ram-sentinel` is a robust userspace memory guardian for Linux.
 
 ## 🎯 Project Goals
 
