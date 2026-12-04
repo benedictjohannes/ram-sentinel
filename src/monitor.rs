@@ -1,8 +1,8 @@
 //! Reads the system into a [`Snapshot`] each tick and keeps the little state that needs:
 //! the PSI baseline and the warning debounce.
 
-use crate::config::RuntimeContext;
-use crate::events::{Event, LogLevel};
+use crate::config::{PsiLimits, RuntimeContext};
+use crate::events::{Event, LogLevel, PsiLatch, RearmReason};
 use crate::logging;
 use crate::policy::{self, Metric, PsiSample, Snapshot, Usage};
 use crate::procfs::{self, ProcReader};
@@ -16,6 +16,9 @@ pub struct Monitor {
     psi_baseline: Option<(u64, Instant)>,
     last_psi: Option<(f64, u64)>,
     last_warn: Option<Instant>,
+    psi_warn_latched: bool,
+    /// When the PSI kill latch was set; `Some` means latched.
+    psi_kill_latched_at: Option<Instant>,
     meminfo_failed_reported: bool,
     swaps_failed_reported: bool,
 }
@@ -27,6 +30,8 @@ impl Monitor {
             psi_baseline: None,
             last_psi: None,
             last_warn: None,
+            psi_warn_latched: false,
+            psi_kill_latched_at: None,
             meminfo_failed_reported: false,
             swaps_failed_reported: false,
         };
@@ -85,6 +90,9 @@ impl Monitor {
 
         if let Some(psi) = ctx.psi {
             snap.psi_percent = self.sample_psi(psi.check_interval_ms);
+            self.rearm_psi(&psi, snap.psi_percent);
+            snap.psi_warn_latched = self.psi_warn_latched;
+            snap.psi_kill_latched = self.psi_kill_latched_at.is_some();
         }
 
         if logging::level() >= LogLevel::Debug {
@@ -139,6 +147,50 @@ impl Monitor {
         }
     }
 
+    /// Releases the PSI latches: warnings when pressure drops below `warn_reset_percent`, kills
+    /// when it drops below `kill_reset_percent` or `kill_cooldown_ms` passes first (so sustained
+    /// pressure that a kill didn't relieve is acted on again rather than ignored forever).
+    fn rearm_psi(&mut self, psi: &PsiLimits, pressure: Option<f64>) {
+        if self.psi_warn_latched
+            && let (Some(p), Some(reset)) = (pressure, psi.warn_reset_percent)
+            && p < reset as f64
+        {
+            self.psi_warn_latched = false;
+            logging::emit(&Event::PsiRearmed {
+                latch: PsiLatch::Warn,
+                reason: RearmReason::BelowReset,
+            });
+        }
+        if let Some(since) = self.psi_kill_latched_at {
+            let reason = if let (Some(p), Some(reset)) = (pressure, psi.kill_reset_percent)
+                && p < reset as f64
+            {
+                Some(RearmReason::BelowReset)
+            } else if since.elapsed().as_millis() as u64 >= psi.kill_cooldown_ms {
+                Some(RearmReason::CooldownElapsed)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                self.psi_kill_latched_at = None;
+                logging::emit(&Event::PsiRearmed {
+                    latch: PsiLatch::Kill,
+                    reason,
+                });
+            }
+        }
+    }
+
+    pub fn latch_psi_warn(&mut self) {
+        self.psi_warn_latched = true;
+    }
+
+    /// Also latches the warning: a kill notification just went out.
+    pub fn latch_psi_kill(&mut self) {
+        self.psi_warn_latched = true;
+        self.psi_kill_latched_at = Some(Instant::now());
+    }
+
     /// Starts a fresh PSI window, e.g. after a kill so pre-kill stalls don't trigger another one.
     pub fn reset_psi_baseline(&mut self) {
         self.psi_baseline = self
@@ -171,5 +223,61 @@ fn report_once(reported: &mut bool, text: &str) {
     if !*reported {
         *reported = true;
         logging::log(LogLevel::Error, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits(cooldown_ms: u64) -> PsiLimits {
+        PsiLimits {
+            warn_percent: Some(40.0),
+            kill: Some((80.0, 1)),
+            check_interval_ms: 10_000,
+            warn_reset_percent: Some(20.0),
+            kill_reset_percent: Some(60.0),
+            kill_cooldown_ms: cooldown_ms,
+        }
+    }
+
+    fn monitor() -> Monitor {
+        Monitor {
+            reader: ProcReader::new(1024),
+            psi_baseline: None,
+            last_psi: None,
+            last_warn: None,
+            psi_warn_latched: false,
+            psi_kill_latched_at: None,
+            meminfo_failed_reported: false,
+            swaps_failed_reported: false,
+        }
+    }
+
+    #[test]
+    fn latches_release_only_below_their_reset_level() {
+        let psi = limits(60_000);
+        let mut m = monitor();
+        m.latch_psi_kill();
+
+        // Between the levels: the warn latch needs < 20, the kill latch < 60.
+        m.rearm_psi(&psi, Some(65.0));
+        assert!(m.psi_warn_latched && m.psi_kill_latched_at.is_some());
+        m.rearm_psi(&psi, None);
+        assert!(m.psi_kill_latched_at.is_some());
+        m.rearm_psi(&psi, Some(59.0));
+        assert!(m.psi_warn_latched && m.psi_kill_latched_at.is_none());
+        m.rearm_psi(&psi, Some(19.0));
+        assert!(!m.psi_warn_latched);
+    }
+
+    #[test]
+    fn kill_latch_expires_when_pressure_never_recovers() {
+        let mut m = monitor();
+        m.latch_psi_kill();
+        m.rearm_psi(&limits(60_000), Some(95.0));
+        assert!(m.psi_kill_latched_at.is_some());
+        m.rearm_psi(&limits(0), Some(95.0));
+        assert!(m.psi_kill_latched_at.is_none());
     }
 }

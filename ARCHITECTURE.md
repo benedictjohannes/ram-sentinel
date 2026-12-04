@@ -51,7 +51,8 @@ The system uses a **Strict Priority** model for configuration.
     * 2 file unreadable / not found, 3 TOML syntax, unknown key, wrong type or bad size, 4 no metric enabled,
       5 value out of range, 6 `/proc/meminfo` unreadable, 7 PSI section invalid, 8 PSI unavailable,
       9 invalid pattern, 11 percent outside 0-100.
-    * Ranges: `check_interval_ms` and `psi.check_interval_ms` 100ms-300s, `warn_reset_ms` 1s-24h, `sigterm_wait_ms` 0-60s.
+    * Ranges: `check_interval_ms` and `psi.check_interval_ms` 100ms-300s, `warn_reset_ms` 1s-24h, `sigterm_wait_ms` 0-60s, `psi.kill_cooldown_ms` 0-1h.
+    * PSI hysteresis: `warn_reset_percent` < `warn_max_percent` < `kill_reset_percent` < `kill_max_percent`; the defaults are half of warn, and the midpoint of warn and kill.
     * All patterns are compiled at startup.
 
 ### 2. Targeting Logic (`kill_targets` & `ignore_targets`)
@@ -81,6 +82,8 @@ Each tick reads a snapshot, then evaluates in strict order of urgency:
 2.  **Warning Triggers** (same order), sent at most once per `warn_reset_ms`.
 
 **PSI:** pressure = growth of `some total` (µs) / wall time (µs), timestamped right after the read. Only a freshly closed window is evaluated. Readings up to 110% are clamped to 100% (timing jitter in a full stall); above that the sample is discarded (`psi_sample_rejected`). The PSI window restarts after every kill sequence so pre-kill stalls can't trigger another one.
+
+**PSI hysteresis:** a PSI warning latches PSI warnings until pressure falls below `warn_reset_percent`. A PSI kill latches PSI kills (and warnings) until pressure falls below `kill_reset_percent` **or** `kill_cooldown_ms` has passed, so sustained pressure that a kill didn't relieve is acted on again instead of ignored. The latches only cover PSI; RAM/swap/zram kills are never held back. Each release logs `psi_rearmed`.
 
 **After a kill:** wait at least 1s before the next check: `MemAvailable` lags process exit because per-CPU memory counters are folded about once a second.
 
@@ -117,6 +120,7 @@ The crux: ram-sentinel must not need memory, or wait on memory, at the moment me
 | `psi_sample_rejected` | WARN | `computed_percent`, `window_ms`, `reason` |
 | `warn` | WARN | `metric` (`ram`\|`swap`\|`zram`\|`psi`), `observed`, `threshold`, `unit` (`bytes`\|`percent`) |
 | `warn_suppressed` | DEBUG | `metric`, `next_allowed_in_ms` |
+| `psi_rearmed` | INFO | `latch` (`warn`\|`kill`), `reason` (`below_reset`\|`cooldown_elapsed`) |
 | `kill_triggered` | ERROR | `seq`, `metric`, `observed`, `threshold`, `unit`, `target_free_bytes` |
 | `kill_candidate` | INFO | `seq`, `pid`, `name`, `match_index` (null outside targets), `score`, `rss_bytes`, `expected_free_bytes` |
 | `kill_signal` | DEBUG | `seq`, `pid`, `signal` |

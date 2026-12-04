@@ -52,6 +52,10 @@ pub struct Snapshot {
     pub swap: Option<Usage>,
     pub zram: Option<Usage>,
     pub psi_percent: Option<f64>,
+    /// A PSI warning was already sent and pressure hasn't fallen below `warn_reset_percent`.
+    pub psi_warn_latched: bool,
+    /// A PSI kill already ran and pressure hasn't fallen below `kill_reset_percent` (or cooled down).
+    pub psi_kill_latched: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,6 +91,7 @@ pub fn evaluate(ctx: &RuntimeContext, snap: &Snapshot) -> Verdict {
         }
     }
     if let (Some(psi), Some(pressure)) = (ctx.psi, snap.psi_percent)
+        && !snap.psi_kill_latched
         && let Some((max, amount)) = psi.kill
         && pressure > max as f64
     {
@@ -108,6 +113,7 @@ pub fn evaluate(ctx: &RuntimeContext, snap: &Snapshot) -> Verdict {
         }
     }
     if let (Some(psi), Some(pressure)) = (ctx.psi, snap.psi_percent)
+        && !snap.psi_warn_latched
         && let Some(max) = psi.warn_percent
         && pressure > max as f64
     {
@@ -264,6 +270,25 @@ mod tests {
         };
         assert_eq!(breach.metric, Metric::Psi);
         assert_eq!(target_free_bytes, 500_000_000);
+    }
+
+    #[test]
+    fn latched_psi_is_not_re_judged() {
+        let psi = |kill, warn| Snapshot {
+            psi_percent: Some(90.0),
+            psi_kill_latched: kill,
+            psi_warn_latched: warn,
+            ..Default::default()
+        };
+        let c = ctx(MINE);
+        assert!(matches!(evaluate(&c, &psi(false, false)), Verdict::Kill { .. }));
+        // A latched kill falls back to the warning, which can itself be latched.
+        assert!(matches!(evaluate(&c, &psi(true, false)), Verdict::Warn(b) if b.metric == Metric::Psi));
+        assert_eq!(evaluate(&c, &psi(true, true)), Verdict::Normal);
+        // The latches only cover PSI: memory pools still kill.
+        let mut snap = psi(true, true);
+        snap.ram = Some(Usage { free: GB / 4, total: 32 * GB });
+        assert!(matches!(evaluate(&c, &snap), Verdict::Kill { breach, .. } if breach.metric == Metric::Ram));
     }
 
     #[test]

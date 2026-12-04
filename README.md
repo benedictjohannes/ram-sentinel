@@ -184,7 +184,7 @@ ram-sentinel --config my-test-config.toml --check-config
 
 ### 📜 Structured Logs
 
-`--log-format json` prints one JSON object per line (`ts`, `mono_ms`, `level`, `event`, plus event fields), e.g. `warn`, `kill_triggered`, `kill_candidate`, `kill_result`, `kill_sequence_end`. Events of one kill sequence share a `seq` number. `--log-level debug` adds a `sample` line per check with every metric. The full event list is in [GEMINI.md](GEMINI.md).
+`--log-format json` prints one JSON object per line (`ts`, `mono_ms`, `level`, `event`, plus event fields), e.g. `warn`, `kill_triggered`, `kill_candidate`, `kill_result`, `kill_sequence_end`. Events of one kill sequence share a `seq` number. `--log-level debug` adds a `sample` line per check with every metric. The full event list is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## 🧠 Design Philosophy
 
@@ -196,6 +196,7 @@ ram-sentinel --config my-test-config.toml --check-config
 4.  **Fail Closed:** A process whose command line, name, or (when a rule needs it) cgroup can't be read is never killed, because it can't be checked against `ignore_targets`.
 5.  **Stay Resident:** The sentinel locks its own memory (`mlockall`), so it isn't swapped out exactly when it has to act. Desktop notifications are sent from a separate thread, so a starved notification daemon can't delay a kill.
 6.  **Kill Until:** By default a RAM/swap/zram kill frees just enough to climb back above the kill threshold. Set `kill_until = "warn_threshold"` to free enough to clear the warning too.
+7.  **PSI Hysteresis:** After a PSI warning or kill, the next one waits until pressure has recovered (`warn_reset_percent`, `kill_reset_percent`), so recovery pressure after a kill does not cause a kill spiral or a stream of repeat warnings. A PSI kill re-arms after `kill_cooldown_ms` regardless, and RAM/swap/zram kills are never held back.
 
 > `ram-sentinel` is heavily inspired by the excellent [`earlyoom`](https://github.com/rfjakob/earlyoom) and the modern [`systemd-oomd`](https://www.freedesktop.org/software/systemd/man/systemd-oomd.service.html), implementing many features I wished they had (like surgical dual-layer targeting and fine grained userspace notification). For a deeper dive into the architectural decisions, see [ARCHITECTURE.md](ARCHITECTURE.md).
 

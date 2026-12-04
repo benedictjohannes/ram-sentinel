@@ -55,6 +55,20 @@ pub enum KillOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum PsiLatch {
+    Warn,
+    Kill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RearmReason {
+    BelowReset,
+    CooldownElapsed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     /// The PID now belongs to a different process than the one selected.
     PidReused,
@@ -113,6 +127,10 @@ pub enum Event<'a> {
         metric: Metric,
         next_allowed_in_ms: u64,
     },
+    PsiRearmed {
+        latch: PsiLatch,
+        reason: RearmReason,
+    },
     KillTriggered {
         seq: u64,
         metric: Metric,
@@ -165,6 +183,7 @@ impl Event<'_> {
                 LogLevel::Debug
             }
             Event::Startup { .. }
+            | Event::PsiRearmed { .. }
             | Event::KillCandidate { .. }
             | Event::KillResult { .. }
             | Event::KillCandidateSkipped { .. } => LogLevel::Info,
@@ -331,6 +350,17 @@ impl fmt::Display for Event<'_> {
                 "{} warning suppressed for another {next_allowed_in_ms}ms",
                 metric_name(*metric)
             ),
+            Event::PsiRearmed { latch, reason } => {
+                let what = match latch {
+                    PsiLatch::Warn => "warnings",
+                    PsiLatch::Kill => "kills",
+                };
+                let why = match reason {
+                    RearmReason::BelowReset => "pressure fell below the reset level",
+                    RearmReason::CooldownElapsed => "cooldown elapsed",
+                };
+                write!(f, "PSI {what} re-armed: {why}")
+            }
             Event::KillTriggered {
                 seq,
                 metric,

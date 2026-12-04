@@ -22,7 +22,7 @@ use crate::config::{Config, ConfigSource, RuntimeContext};
 use crate::events::{Event, LogLevel, LogMode};
 use crate::killer::Killer;
 use crate::monitor::Monitor;
-use crate::policy::Verdict;
+use crate::policy::{Metric, Verdict};
 
 /// Pause after a kill sequence before checking again. `MemAvailable` lags behind process
 /// exits because the kernel folds per-CPU memory counters about once a second; checking
@@ -198,6 +198,9 @@ fn run_loop(ctx: RuntimeContext, no_kill: bool, locked_memory: bool) {
             Verdict::Normal => {}
             Verdict::Warn(b) => {
                 if monitor.try_warn(&ctx, b.metric) {
+                    if b.metric == Metric::Psi {
+                        monitor.latch_psi_warn();
+                    }
                     logging::emit(&Event::Warn {
                         metric: b.metric,
                         observed: b.observed,
@@ -220,6 +223,9 @@ fn run_loop(ctx: RuntimeContext, no_kill: bool, locked_memory: bool) {
                 target_free_bytes,
             } => {
                 killer.run(&ctx, &breach, target_free_bytes);
+                if breach.metric == Metric::Psi {
+                    monitor.latch_psi_kill();
+                }
                 monitor.reset_psi_baseline();
                 pause_ms = pause_ms.max(SETTLE_MS);
             }

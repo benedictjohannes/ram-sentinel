@@ -96,3 +96,9 @@ warn_max_percent = 40.0     # "Stuttering" detected (Yellow alert)
 kill_max_percent = 85.0     # "Lockup Imminent" (Red alert)
 amount_to_free = "1GB"      # If psi triggers, kill until this amount is freed
 # check_interval_ms = 5000  # PSI has its own polling interval (defaults to 10x global)
+
+# Hysteresis: after a PSI warning/kill, the next one waits until pressure has recovered.
+# warn_reset_percent = 20.0 # Re-arm PSI warnings below this. Must be < warn_max_percent (default: half of it)
+# kill_reset_percent = 62.5 # Re-arm PSI kills below this. Must be > warn_max_percent and < kill_max_percent
+#                           # (default: midpoint of the two)
+# kill_cooldown_ms = 30000  # PSI kills re-arm after this long even if pressure never recovers (default 30s)
