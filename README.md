@@ -123,6 +123,8 @@ systemctl --user daemon-reload
 systemctl --user enable --now ram-sentinel
 ```
 
+> The unit's `ExecStart` points at the binary you ran. Run it from a stable location (`~/.cargo/bin`, `/usr/local/bin`), not a cargo `target/` directory: `cargo clean` would delete it and silently stop the service.
+
 ## ⚙️ Configuration
 
 `ram-sentinel` looks for a config file in `$XDG_CONFIG_HOME/ram-sentinel.toml` (usually `~/.config/ram-sentinel.toml`).
@@ -148,13 +150,6 @@ If no config file is found, `ram-sentinel` loads this configuration automaticall
 <summary><b>View Sane Defaults: Conservative and prevents hard lockups.</b></summary>
 
 ```toml
-[ram]
-warn_min_free_percent = 10.0
-kill_min_free_percent = 5.0
-
-[psi]
-# PSI disabled by default to be safe
-
 check_interval_ms = 1000
 warn_reset_ms = 30000
 sigterm_wait_ms = 5000
@@ -165,6 +160,13 @@ kill_targets = [
 allow_kill_outside_targets = false
 ignore_targets = ["ram-sentinel"]
 kill_strategy = "highest_oom_score"
+kill_until = "kill_threshold"
+
+[ram]
+warn_min_free_percent = 10.0
+kill_min_free_percent = 5.0
+
+# PSI, swap and zram monitoring are disabled by default to be safe
 ```
 </details>
 
@@ -180,13 +182,20 @@ ram-sentinel --check-config
 ram-sentinel --config my-test-config.toml --check-config
 ```
 
+### 📜 Structured Logs
+
+`--log-format json` prints one JSON object per line (`ts`, `mono_ms`, `level`, `event`, plus event fields), e.g. `warn`, `kill_triggered`, `kill_candidate`, `kill_result`, `kill_sequence_end`. Events of one kill sequence share a `seq` number. `--log-level debug` adds a `sample` line per check with every metric. The full event list is in [GEMINI.md](GEMINI.md).
+
 ## 🧠 Design Philosophy
 
 `ram-sentinel` is built on the **Safety First** doctrine.
 
 1.  **Priority Queues:** We define a priority system for processes. `kill_targets` are "Second Class Citizens" that gets sacrificed first. Processes in `ignore_targets` would never be targetted. Other apps are only touched if shedding the expendables didn't solve the memory crisis.
-2.  **Identity Verification:** Before sending the final `SIGKILL`, the sentinel verifies that the PID's `create_time` matches the victim it selected 3 seconds ago. This prevents the "PID Reuse" race condition where a guardian accidentally kills a brand new process that grabbed the dead victim's PID.
+2.  **Identity Verification:** The sentinel opens a `pidfd` for the victim and confirms its start time matches the process it selected before signalling. From then on, signals go through the pidfd, which always refers to that exact process. A brand new process that grabbed a dead victim's PID can never be hit.
 3.  **Strict Override:** Configuration follows a "Manual Override" logic. If you set a specific Byte limit (`500MB`), the vague Percentage limit (`5%`) is ignored. You get exactly what you ask for.
+4.  **Fail Closed:** A process whose command line, name, or (when a rule needs it) cgroup can't be read is never killed, because it can't be checked against `ignore_targets`.
+5.  **Stay Resident:** The sentinel locks its own memory (`mlockall`), so it isn't swapped out exactly when it has to act. Desktop notifications are sent from a separate thread, so a starved notification daemon can't delay a kill.
+6.  **Kill Until:** By default a RAM/swap/zram kill frees just enough to climb back above the kill threshold. Set `kill_until = "warn_threshold"` to free enough to clear the warning too.
 
 > `ram-sentinel` is heavily inspired by the excellent [`earlyoom`](https://github.com/rfjakob/earlyoom) and the modern [`systemd-oomd`](https://www.freedesktop.org/software/systemd/man/systemd-oomd.service.html), implementing many features I wished they had (like surgical dual-layer targeting and fine grained userspace notification). For a deeper dive into the architectural decisions, see [GEMINI.md](GEMINI.md).
 
@@ -198,9 +207,9 @@ The project is in an exciting early stage. I've used ram-sentinel on my CachyOS 
 
 #### 1. Comprehensive Integration Testing Framework
 
-This project deliberately skipped traditional unit tests: mocking the wild west of `/proc`, PSI, and real-world process chaos just breeds false confidence.
+Unit tests cover what can be tested honestly: parsing real kernel text from `/proc`, the warn/kill decisions, target matching and configuration validation, plus real-process tests that spawn and terminate `sleep` children. What they can't prove is behavior under real memory pressure.
 
-Instead, the project aims to build a full end-to-end behavioral testing suite:
+For that, the project aims to build a full end-to-end behavioral testing suite:
 - Runs the **exact release binaries** in a clean, reproducible environment (e.g., a minimal Ubuntu VM via virsh with 2 CPUs / 4GB RAM—the perfect choke point).
 - Includes a **coordinator** to orchestrate scenarios and a **troublemaker** to simulate realistic culprits (sleeping renderer tabs, RAM-hungry spikes, mixed workloads).
 - Parses structured logs, monitors live PSI/meminfo, and asserts **surgical precision**: "Did it snipe only the lazy tabs without touching the IDE?"

@@ -1,28 +1,36 @@
 use std::env;
-use std::path::PathBuf;
 
 pub fn get_systemd_unit() -> String {
-    let path_result: Result<PathBuf, std::io::Error> = env::current_exe();
-
-    let exec_start_path = match path_result {
-        Ok(path_buf) => format!("ExecStart={}", path_buf.to_string_lossy().into_owned()),
-        Err(_e) => {
-            let fallback_path =
-                "# Ensure this path is correct\nExecStart=/usr/local/bin/ram-sentinel";
-            fallback_path.to_owned()
+    let exec_start = match env::current_exe() {
+        Ok(path) => {
+            let path = path.to_string_lossy();
+            let note = if path.contains("/target/") {
+                "# This is a cargo build directory: `cargo clean` deletes it and the service stops.\n# Install the binary somewhere stable (e.g. `cargo install --path .`) and point ExecStart there.\n"
+            } else {
+                ""
+            };
+            format!("{note}ExecStart={path}")
         }
+        Err(_) => "# Ensure this path is correct\nExecStart=/usr/local/bin/ram-sentinel".to_owned(),
     };
-    let unit_file_content: String = format!(
+    format!(
         r#"[Unit]
 Description=RAM Sentinel - OOM Prevention Daemon
 Documentation=https://github.com/benedictjohannes/ram-sentinel
 After=graphical-session.target
+# Stop retrying after 5 failed starts within 5 minutes (e.g. a missing binary) instead of
+# looping forever; `systemctl --user status ram-sentinel` then shows the failure.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
-{}
+{exec_start}
 Restart=on-failure
 RestartSec=5s
+# ram-sentinel locks its memory (mlockall) so it isn't swapped out when it's needed most.
+# This needs the memlock limit to cover its few MB; it logs locked_memory=false otherwise.
+# LimitMEMLOCK=64M
 # Unprivileged users cannot usually set negative Nice/OOMScore to run with highest priority.
 # To properly use these settings, check /etc/security/limits.conf and journalctl logs.
 # Nice=-10
@@ -30,8 +38,6 @@ RestartSec=5s
 
 [Install]
 WantedBy=default.target
-"#,
-        exec_start_path,
-    );
-    unit_file_content
+"#
+    )
 }

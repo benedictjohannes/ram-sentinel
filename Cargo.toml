@@ -8,7 +8,6 @@ repository = "https://github.com/benedictjohannes/ram-sentinel"
 readme = "README.md"
 keywords = ["oom", "linux", "memory", "psi", "daemon"]
 categories = ["os::linux-apis", "memory-management", "command-line-utilities"]
-homepage = "https://github.com/benedictjohannes/ram-sentinel"
 documentation = "https://docs.rs/ram-sentinel"
 
 [dependencies]
@@ -16,14 +15,12 @@ byte-unit = "5.2.0"
 chrono = "0.4.42"
 clap = { version = "4.5.53", features = ["derive"] }
 directories = "6.0.0"
-env_logger = "0.11.8"
-log = "0.4.29"
-nix = { version = "0.30.1", features = ["signal", "process"] }
+libc = "0.2.178"
+nix = { version = "0.30.1", features = ["signal", "user"] }
 notify-rust = "4.11.7"
 regex = "1.12.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
-sysinfo = { version = "0.37.2", features = ["system"] }
 toml = "0.9.8"
 
 [profile.release]

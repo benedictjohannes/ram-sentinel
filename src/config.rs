@@ -1,432 +1,518 @@
+//! Configuration: the TOML shape users write ([`Config`]), validated once into the
+//! [`RuntimeContext`] the daemon runs with.
+
 use crate::config_error::ConfigError;
-use crate::events::{LogLevel, SentinelEvent};
-use crate::logging;
-use crate::psi;
-use crate::utils::parse_size;
-use regex::Regex;
-use serde::{Deserialize, Serialize};
+use crate::procfs;
+use crate::targeting::{self, Targets};
+use byte_unit::Byte;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const INTERVAL_RANGE: (u64, u64) = (100, 300_000);
+const WARN_RESET_RANGE: (u64, u64) = (1_000, 86_400_000);
+const SIGTERM_WAIT_RANGE: (u64, u64) = (0, 60_000);
+const PSI_PATH: &str = "/proc/pressure/memory";
+
+/// A byte size written as a string such as `"500MB"` or `"1.5GiB"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteSize(pub u64);
+
+impl<'de> Deserialize<'de> for ByteSize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Byte::parse_str(&s, true)
+            .map(|b| ByteSize(b.as_u64()))
+            .map_err(|e| serde::de::Error::custom(format!("invalid size '{s}': {e}")))
+    }
+}
+
+impl Serialize for ByteSize {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // Exact unit, so the printed value parses back to the same number of bytes.
+        s.serialize_str(&format!("{:-#}", Byte::from_u64(self.0)))
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
-    // Metric Triggers
-    pub psi: Option<psi::PsiConfig>,
+    pub psi: Option<PsiConfig>,
     pub ram: Option<MemoryConfig>,
     pub swap: Option<MemoryConfig>,
     pub zram: Option<MemoryConfig>,
 
-    // Operational Settings
     #[serde(default = "default_interval")]
     pub check_interval_ms: u64,
-    #[serde(default = "warn_interval")]
+    #[serde(default = "default_warn_reset")]
     pub warn_reset_ms: u64,
-    #[serde(default = "sigterm_wait_ms")]
+    #[serde(default = "default_sigterm_wait")]
     pub sigterm_wait_ms: u64,
 
-    // Targeting Logic
     #[serde(default = "default_ignore_targets")]
     pub ignore_targets: Vec<String>,
-
     #[serde(default = "default_kill_targets")]
     pub kill_targets: Vec<String>,
-
-    #[serde(default = "default_strategy")]
+    #[serde(default)]
     pub kill_strategy: KillStrategy,
-
-    #[serde(default = "default_allow_kill_outside_targets")]
+    #[serde(default)]
     pub allow_kill_outside_targets: bool,
+    #[serde(default)]
+    pub kill_until: KillUntil,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryConfig {
-    pub warn_min_free_bytes: Option<String>,
+    pub warn_min_free_bytes: Option<ByteSize>,
     pub warn_min_free_percent: Option<f32>,
-    pub kill_min_free_bytes: Option<String>,
-    pub kill_min_free_percent: Option<f32>,
-}
-#[derive(Debug, Clone)]
-pub struct MemoryConfigParsed {
-    pub warn_min_free_bytes: Option<u64>,
-    pub warn_min_free_percent: Option<f32>,
-    pub kill_min_free_bytes: Option<u64>,
+    pub kill_min_free_bytes: Option<ByteSize>,
     pub kill_min_free_percent: Option<f32>,
 }
 
-impl MemoryConfigParsed {
-    pub fn try_from_config(config: MemoryConfig) -> Result<Self, ConfigError> {
-        let warn_min_free_bytes = if let Some(s) = config.warn_min_free_bytes.as_ref() {
-            Some(parse_size(s).ok_or_else(|| {
-                ConfigError::InvalidSize("warn_min_free_bytes".to_string(), s.clone())
-            })?)
-        } else {
-            None
-        };
-
-        let kill_min_free_bytes = if let Some(s) = config.kill_min_free_bytes.as_ref() {
-            Some(parse_size(s).ok_or_else(|| {
-                ConfigError::InvalidSize("kill_min_free_bytes".to_string(), s.clone())
-            })?)
-        } else {
-            None
-        };
-
-        if let Some(p) = config.warn_min_free_percent {
-            if !(0.0..=100.0).contains(&p) {
-                return Err(ConfigError::InvalidPercent(
-                    "warn_min_free_percent".to_string(),
-                    p,
-                ));
-            }
-        }
-
-        if let Some(p) = config.kill_min_free_percent {
-            if !(0.0..=100.0).contains(&p) {
-                return Err(ConfigError::InvalidPercent(
-                    "kill_min_free_percent".to_string(),
-                    p,
-                ));
-            }
-        }
-
-        Ok(Self {
-            warn_min_free_bytes,
-            warn_min_free_percent: config.warn_min_free_percent,
-            kill_min_free_bytes,
-            kill_min_free_percent: config.kill_min_free_percent,
-        })
-    }
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PsiConfig {
+    pub warn_max_percent: Option<f32>,
+    pub kill_max_percent: Option<f32>,
+    pub amount_to_free: Option<ByteSize>,
+    pub check_interval_ms: Option<u64>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KillStrategy {
     LargestRss,
+    #[default]
     HighestOomScore,
 }
 
-impl MemoryConfig {
-    fn is_effectively_empty(&self) -> bool {
-        self.warn_min_free_bytes.is_none()
-            && self.warn_min_free_percent.is_none()
-            && self.kill_min_free_bytes.is_none()
-            && self.kill_min_free_percent.is_none()
-    }
+/// How much a RAM/swap/zram-triggered kill sequence frees.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KillUntil {
+    /// Free just enough to get back above the kill threshold.
+    #[default]
+    KillThreshold,
+    /// Free enough to get back above the warn threshold (falls back to the kill threshold
+    /// when no warn threshold is set).
+    WarnThreshold,
 }
 
-// Default Generators
 fn default_interval() -> u64 {
     1000
 }
-fn warn_interval() -> u64 {
-    30000
+fn default_warn_reset() -> u64 {
+    30_000
 }
-fn sigterm_wait_ms() -> u64 {
+fn default_sigterm_wait() -> u64 {
     5000
 }
-fn default_strategy() -> KillStrategy {
-    KillStrategy::HighestOomScore
-}
 fn default_kill_targets() -> Vec<String> {
-    vec!["type=renderer".to_string(), "-contentproc".to_string()]
-}
-fn default_allow_kill_outside_targets() -> bool {
-    false
+    vec!["type=renderer".into(), "-contentproc".into()]
 }
 fn default_ignore_targets() -> Vec<String> {
-    vec!["ram-sentinel".to_string()]
+    vec!["ram-sentinel".into()]
 }
 
-#[derive(Debug)]
-pub struct RuntimeContext {
-    pub psi: Option<psi::PsiConfigParsed>,
-    pub ram: Option<MemoryConfigParsed>,
-    pub swap: Option<MemoryConfigParsed>,
-    pub zram: Option<MemoryConfigParsed>,
+/// A threshold after applying the strict-priority rule (bytes override percent).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Threshold {
+    Bytes(u64),
+    Percent(f32),
+}
 
+impl Threshold {
+    pub fn to_bytes(self, total: u64) -> u64 {
+        match self {
+            Threshold::Bytes(b) => b,
+            Threshold::Percent(p) => (total as f64 * p as f64 / 100.0) as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemoryLimits {
+    pub warn: Option<Threshold>,
+    pub kill: Option<Threshold>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PsiLimits {
+    pub warn_percent: Option<f32>,
+    /// Kill threshold and how much to free when it is crossed.
+    pub kill: Option<(f32, u64)>,
+    pub check_interval_ms: u64,
+}
+
+pub struct RuntimeContext {
+    pub ram: Option<MemoryLimits>,
+    pub swap: Option<MemoryLimits>,
+    pub zram: Option<MemoryLimits>,
+    pub psi: Option<PsiLimits>,
     pub check_interval_ms: u64,
     pub warn_reset_ms: u64,
     pub sigterm_wait_ms: u64,
-
     pub kill_strategy: KillStrategy,
-
-    pub ignore_targets_regex: Vec<TargetPattern>,
-    pub kill_targets_regex: Vec<TargetPattern>,
-    pub allow_kill_outside_targets: bool,
+    pub kill_until: KillUntil,
+    pub targets: Targets,
 }
 
-#[derive(Debug)]
-pub struct TargetPattern {
-    pub cgroup: Option<Pattern>,
-    pub cmdline: Pattern,
-}
-
-#[derive(Debug)]
-pub enum Pattern {
-    Literal(String),
-    Regex(Regex),
-    StartsWith(String),
-}
-
-impl Pattern {
-    pub fn matches(&self, s: &str) -> bool {
-        match self {
-            Pattern::Literal(lit) => s.contains(lit),
-            Pattern::Regex(re) => re.is_match(s),
-            Pattern::StartsWith(prefix) => s.starts_with(prefix),
-        }
+impl RuntimeContext {
+    pub fn metrics_enabled(&self) -> Vec<&'static str> {
+        [
+            ("ram", self.ram.is_some()),
+            ("swap", self.swap.is_some()),
+            ("zram", self.zram.is_some()),
+            ("psi", self.psi.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect()
     }
+}
+
+/// Where the configuration came from, for the startup log.
+pub enum ConfigSource {
+    File(PathBuf),
+    Defaults,
 }
 
 impl Config {
-    pub fn load(cli_config_path: Option<PathBuf>) -> Result<RuntimeContext, ConfigError> {
-        let config = Self::load_raw_validated(cli_config_path)?;
-
-        // Optimization: Compile Regex patterns
-        let ignore_targets_regex = compile_patterns(&config.ignore_targets, "ignore_targets")?;
-        let kill_targets_regex = compile_patterns(&config.kill_targets, "kill_targets")?;
-
-        let psi_parsed = if let Some(p) = config.psi {
-            let parsed = psi::PsiConfigParsed::try_from_config(p, config.check_interval_ms)
-                .map_err(|e| ConfigError::PsiConfig(e.to_string()))?;
-
-            if let Err(e) = psi::validate_psi_availability() {
-                return Err(ConfigError::PsiUnavailable(e.to_string()));
-            }
-            Some(parsed)
-        } else {
-            None
-        };
-
-        let ram_parsed = if let Some(r) = config.ram {
-            Some(MemoryConfigParsed::try_from_config(r)?)
-        } else {
-            None
-        };
-
-        let swap_parsed = if let Some(s) = config.swap {
-            Some(MemoryConfigParsed::try_from_config(s)?)
-        } else {
-            None
-        };
-
-        let zram_parsed = if let Some(z) = config.zram {
-            Some(MemoryConfigParsed::try_from_config(z)?)
-        } else {
-            None
-        };
-
-        Ok(RuntimeContext {
-            psi: psi_parsed,
-            ram: ram_parsed,
-            swap: swap_parsed,
-            zram: zram_parsed,
-            check_interval_ms: config.check_interval_ms,
-            warn_reset_ms: config.warn_reset_ms,
-            sigterm_wait_ms: config.sigterm_wait_ms,
-            kill_strategy: config.kill_strategy,
-            ignore_targets_regex,
-            kill_targets_regex,
-            allow_kill_outside_targets: config.allow_kill_outside_targets,
-        })
-    }
-
-    pub fn load_raw_validated(cli_config_path: Option<PathBuf>) -> Result<Config, ConfigError> {
-        let mut config = match cli_config_path {
-            Some(path) => {
-                if !path.exists() {
-                    return Err(ConfigError::ConfigFileNotFound(path));
-                }
-                Self::parse_file(&path)?
-            }
-            None => Self::find_and_load_config()?,
-        };
-
-        config.validate()?;
-        Ok(config)
-    }
-
-    fn find_and_load_config() -> Result<Config, ConfigError> {
-        if let Some(config_home) =
-            directories::BaseDirs::new().map(|b| b.config_dir().to_path_buf())
-        {
-            let path = config_home.join("ram-sentinel.toml");
-            if path.exists() {
-                return Self::parse_file(&path);
-            }
+    pub fn sane_defaults() -> Config {
+        Config {
+            psi: None,
+            ram: Some(MemoryConfig {
+                warn_min_free_percent: Some(10.0),
+                kill_min_free_percent: Some(5.0),
+                ..Default::default()
+            }),
+            swap: None,
+            zram: None,
+            check_interval_ms: default_interval(),
+            warn_reset_ms: default_warn_reset(),
+            sigterm_wait_ms: default_sigterm_wait(),
+            ignore_targets: default_ignore_targets(),
+            kill_targets: default_kill_targets(),
+            kill_strategy: KillStrategy::default(),
+            allow_kill_outside_targets: false,
+            kill_until: KillUntil::default(),
         }
+    }
 
-        logging::emit(&SentinelEvent::Message {
-            level: LogLevel::Info,
-            text: "No configuration file found. Loading sane defaults.",
-        });
-        Ok(Self::sane_defaults())
+    /// Loads the explicit path, or `$XDG_CONFIG_HOME/ram-sentinel.toml`, or the defaults.
+    pub fn load(cli_path: Option<PathBuf>) -> Result<(Config, ConfigSource), ConfigError> {
+        let path = match cli_path {
+            Some(p) if !p.exists() => return Err(ConfigError::ConfigFileNotFound(p)),
+            Some(p) => Some(p),
+            None => directories::BaseDirs::new()
+                .map(|b| b.config_dir().join("ram-sentinel.toml"))
+                .filter(|p| p.exists()),
+        };
+        match path {
+            Some(p) => Ok((Self::parse_file(&p)?, ConfigSource::File(p))),
+            None => Ok((Self::sane_defaults(), ConfigSource::Defaults)),
+        }
     }
 
     fn parse_file(path: &Path) -> Result<Config, ConfigError> {
-        let content =
+        let text =
             fs::read_to_string(path).map_err(|e| ConfigError::FileRead(path.to_path_buf(), e))?;
-
-        toml::from_str(&content)
-            .map_err(|e| ConfigError::FileParse(path.to_path_buf(), e.to_string()))
+        toml::from_str(&text).map_err(|e| ConfigError::FileParse(path.to_path_buf(), e.to_string()))
     }
 
-    pub fn sane_defaults() -> Config {
-        Config {
-            psi: Some(psi::PsiConfig {
-                warn_max_percent: None,
-                kill_max_percent: None,
-                amount_to_free: None,
-                check_interval_ms: None,
-            }),
-            ram: Some(MemoryConfig {
-                warn_min_free_bytes: None,
-                warn_min_free_percent: Some(10.0),
-                kill_min_free_bytes: None,
-                kill_min_free_percent: Some(5.0),
-            }),
-            swap: Some(MemoryConfig {
-                warn_min_free_bytes: None,
-                warn_min_free_percent: None,
-                kill_min_free_bytes: None,
-                kill_min_free_percent: None,
-            }),
-            zram: Some(MemoryConfig {
-                warn_min_free_bytes: None,
-                warn_min_free_percent: None,
-                kill_min_free_bytes: None,
-                kill_min_free_percent: None,
-            }),
-            check_interval_ms: default_interval(),
-            warn_reset_ms: warn_interval(),
-            sigterm_wait_ms: sigterm_wait_ms(),
-            ignore_targets: default_ignore_targets(),
-            kill_targets: default_kill_targets(),
-            kill_strategy: default_strategy(),
-            allow_kill_outside_targets: default_allow_kill_outside_targets(),
+    /// Validates everything and builds the runtime context. `total_ram` bounds `amount_to_free`;
+    /// `psi_available` is checked only when PSI is configured.
+    pub fn build(
+        self,
+        total_ram: u64,
+        psi_available: impl FnOnce() -> Result<(), String>,
+    ) -> Result<RuntimeContext, ConfigError> {
+        check_range("check_interval_ms", self.check_interval_ms, INTERVAL_RANGE)?;
+        check_range("warn_reset_ms", self.warn_reset_ms, WARN_RESET_RANGE)?;
+        check_range("sigterm_wait_ms", self.sigterm_wait_ms, SIGTERM_WAIT_RANGE)?;
+
+        let ram = memory_limits("ram", self.ram)?;
+        let swap = memory_limits("swap", self.swap)?;
+        let zram = memory_limits("zram", self.zram)?;
+        let psi = psi_limits(self.psi, self.check_interval_ms, total_ram)?;
+        if psi.is_some() {
+            psi_available().map_err(ConfigError::PsiUnavailable)?;
         }
-    }
-
-    fn validate(&mut self) -> Result<(), ConfigError> {
-        let psi_empty = self.psi.as_ref().map_or(true, |p| p.is_effectively_empty());
-        let ram_empty = self.ram.as_ref().map_or(true, |r| r.is_effectively_empty());
-        let swap_empty = self
-            .swap
-            .as_ref()
-            .map_or(true, |s| s.is_effectively_empty());
-        let zram_empty = self
-            .zram
-            .as_ref()
-            .map_or(true, |z| z.is_effectively_empty());
-
-        if psi_empty && ram_empty && swap_empty && zram_empty {
+        if ram.is_none() && swap.is_none() && zram.is_none() && psi.is_none() {
             return Err(ConfigError::EffectiveEmpty);
         }
 
-        // Detailed Validation
-        if let Some(r) = self.ram.as_ref() {
-            MemoryConfigParsed::try_from_config(r.clone())?;
-        }
-
-        if let Some(s) = self.swap.as_ref() {
-            MemoryConfigParsed::try_from_config(s.clone())?;
-        }
-
-        if let Some(z) = self.zram.as_ref() {
-            MemoryConfigParsed::try_from_config(z.clone())?;
-        }
-
-        if let Some(p) = self.psi.as_ref() {
-            psi::PsiConfigParsed::try_from_config(p.clone(), self.check_interval_ms)
-                .map_err(|e| ConfigError::PsiConfig(e.to_string()))?;
-        }
-
-        // Validate Patterns
-        compile_patterns(&self.ignore_targets, "ignore_targets")?;
-        compile_patterns(&self.kill_targets, "kill_targets")?;
-
-        if psi_empty {
-            self.psi = None;
-        }
-        if ram_empty {
-            self.ram = None;
-        }
-        if swap_empty {
-            self.swap = None;
-        }
-        if zram_empty {
-            self.zram = None;
-        }
-
-        if self.check_interval_ms > 300000 {
-            return Err(ConfigError::IntervalTooHigh(self.check_interval_ms));
-        }
-
-        if self.check_interval_ms < 100 {
-            return Err(ConfigError::IntervalTooLow(self.check_interval_ms));
-        }
-
-        Ok(())
-    }
-}
-
-fn compile_patterns(raw: &[String], field_name: &str) -> Result<Vec<TargetPattern>, ConfigError> {
-    let mut patterns = Vec::new();
-    for (i, raw_str) in raw.iter().enumerate() {
-        if raw_str.starts_with("@[") {
-            if let Some(end_bracket) = raw_str.find("]@ ") {
-                let cgroup_part = &raw_str[2..end_bracket];
-                let cmdline_part = &raw_str[end_bracket + 3..];
-
-                let cgroup_pat = parse_single_pattern(cgroup_part, field_name, i, raw_str)?;
-                let cmdline_pat = parse_single_pattern(cmdline_part, field_name, i, raw_str)?;
-
-                patterns.push(TargetPattern {
-                    cgroup: Some(cgroup_pat),
-                    cmdline: cmdline_pat,
-                });
-                continue;
-            } else {
-                return Err(ConfigError::FileParse(
-                    PathBuf::from("config"),
-                    format!(
-                        "Invalid pattern in {}: missing mandatory closing ']@ ' in '{}'",
-                        field_name, raw_str
-                    ),
-                ));
+        let pattern_err = |field: &'static str| {
+            move |e: targeting::PatternError| ConfigError::Pattern {
+                field,
+                index: e.index,
+                pattern: e.pattern,
+                message: e.message,
             }
-        }
+        };
+        let targets = Targets {
+            ignore: targeting::compile_patterns(&self.ignore_targets)
+                .map_err(pattern_err("ignore_targets"))?,
+            kill: targeting::compile_patterns(&self.kill_targets)
+                .map_err(pattern_err("kill_targets"))?,
+            allow_outside: self.allow_kill_outside_targets,
+        };
 
-        // Fallback or explicit cmdline-only
-        let cmdline_pat = parse_single_pattern(raw_str, field_name, i, raw_str)?;
-        patterns.push(TargetPattern {
-            cgroup: None,
-            cmdline: cmdline_pat,
-        });
+        Ok(RuntimeContext {
+            ram,
+            swap,
+            zram,
+            psi,
+            check_interval_ms: self.check_interval_ms,
+            warn_reset_ms: self.warn_reset_ms,
+            sigterm_wait_ms: self.sigterm_wait_ms,
+            kill_strategy: self.kill_strategy,
+            kill_until: self.kill_until,
+            targets,
+        })
     }
-    Ok(patterns)
 }
 
-fn parse_single_pattern(
-    s: &str,
-    field_name: &str,
-    index: usize,
-    raw_full: &str,
-) -> Result<Pattern, ConfigError> {
-    if s.starts_with('/') && s.ends_with('/') && s.len() > 2 {
-        let regex_str = &s[1..s.len() - 1];
-        match Regex::new(regex_str) {
-            Ok(re) => Ok(Pattern::Regex(re)),
-            Err(e) => Err(ConfigError::RegexError(
-                field_name.to_string(),
-                index,
-                raw_full.to_string(),
-                e.to_string(),
-            )),
-        }
-    } else if s.starts_with('^') && s.len() > 1 {
-        Ok(Pattern::StartsWith(s[1..].to_string()))
+/// Probes the real system: total RAM and PSI support.
+pub fn build_for_this_system(config: Config) -> Result<RuntimeContext, ConfigError> {
+    let total_ram = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| procfs::parse_meminfo(&t))
+        .map(|m| m.total)
+        .ok_or(ConfigError::MemInfoUnavailable)?;
+    config.build(total_ram, || {
+        let text = fs::read_to_string(PSI_PATH).map_err(|e| e.to_string())?;
+        procfs::parse_psi_some_total(&text)
+            .map(|_| ())
+            .ok_or_else(|| "no 'some ... total=' line".to_string())
+    })
+}
+
+fn check_range(field: &'static str, value: u64, (min, max): (u64, u64)) -> Result<(), ConfigError> {
+    if (min..=max).contains(&value) {
+        Ok(())
     } else {
-        Ok(Pattern::Literal(s.to_string()))
+        Err(ConfigError::OutOfRange {
+            field,
+            value,
+            min,
+            max,
+        })
+    }
+}
+
+fn check_percent(
+    section: &str,
+    field: &str,
+    value: Option<f32>,
+) -> Result<Option<f32>, ConfigError> {
+    match value {
+        Some(p) if !(0.0..=100.0).contains(&p) => {
+            Err(ConfigError::InvalidPercent(format!("{section}.{field}"), p))
+        }
+        other => Ok(other),
+    }
+}
+
+fn memory_limits(
+    section: &'static str,
+    cfg: Option<MemoryConfig>,
+) -> Result<Option<MemoryLimits>, ConfigError> {
+    let Some(cfg) = cfg else { return Ok(None) };
+    let warn_pct = check_percent(section, "warn_min_free_percent", cfg.warn_min_free_percent)?;
+    let kill_pct = check_percent(section, "kill_min_free_percent", cfg.kill_min_free_percent)?;
+    let pick = |bytes: Option<ByteSize>, pct: Option<f32>| match (bytes, pct) {
+        (Some(b), _) => Some(Threshold::Bytes(b.0)),
+        (None, Some(p)) => Some(Threshold::Percent(p)),
+        (None, None) => None,
+    };
+    let limits = MemoryLimits {
+        warn: pick(cfg.warn_min_free_bytes, warn_pct),
+        kill: pick(cfg.kill_min_free_bytes, kill_pct),
+    };
+    Ok((limits.warn.is_some() || limits.kill.is_some()).then_some(limits))
+}
+
+fn psi_limits(
+    cfg: Option<PsiConfig>,
+    global_interval: u64,
+    total_ram: u64,
+) -> Result<Option<PsiLimits>, ConfigError> {
+    let Some(cfg) = cfg else { return Ok(None) };
+    let psi_err = |msg: String| ConfigError::PsiConfig(msg);
+    let warn_percent = check_percent("psi", "warn_max_percent", cfg.warn_max_percent)?;
+    let kill_percent = check_percent("psi", "kill_max_percent", cfg.kill_max_percent)?;
+    if warn_percent.is_none() && kill_percent.is_none() {
+        return Ok(None);
+    }
+
+    let kill = match (kill_percent, cfg.amount_to_free) {
+        (None, _) => None,
+        (Some(_), None) => {
+            return Err(psi_err(
+                "kill_max_percent is set but amount_to_free is missing".into(),
+            ));
+        }
+        (Some(_), Some(ByteSize(0))) => {
+            return Err(psi_err("amount_to_free must be greater than 0".into()));
+        }
+        (Some(_), Some(ByteSize(amount))) if amount > total_ram / 2 => {
+            return Err(psi_err(format!(
+                "amount_to_free ({amount} bytes) exceeds 50% of total RAM ({total_ram} bytes)"
+            )));
+        }
+        (Some(pct), Some(ByteSize(amount))) => Some((pct, amount)),
+    };
+
+    let check_interval_ms = cfg
+        .check_interval_ms
+        .unwrap_or_else(|| (global_interval * 10).min(INTERVAL_RANGE.1));
+    check_range("psi.check_interval_ms", check_interval_ms, INTERVAL_RANGE)?;
+
+    Ok(Some(PsiLimits {
+        warn_percent,
+        kill,
+        check_interval_ms,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    fn build(toml_text: &str) -> Result<RuntimeContext, ConfigError> {
+        let cfg: Config = toml::from_str(toml_text)
+            .map_err(|e| ConfigError::FileParse(PathBuf::new(), e.to_string()))?;
+        cfg.build(32 * GIB, || Ok(()))
+    }
+
+    #[test]
+    fn defaults_build_and_round_trip_through_toml() {
+        let text = toml::to_string(&Config::sane_defaults()).unwrap();
+        let ctx = build(&text).unwrap();
+        assert_eq!(ctx.metrics_enabled(), ["ram"]);
+        assert_eq!(ctx.kill_until, KillUntil::KillThreshold);
+    }
+
+    #[test]
+    fn bytes_override_percent() {
+        let ctx = build("[ram]\nwarn_min_free_percent = 10.0\nwarn_min_free_bytes = \"2000MB\"\nkill_min_free_percent = 5.0\n").unwrap();
+        let ram = ctx.ram.unwrap();
+        assert_eq!(ram.warn, Some(Threshold::Bytes(2_000_000_000)));
+        assert_eq!(ram.kill, Some(Threshold::Percent(5.0)));
+    }
+
+    #[test]
+    fn sizes_print_back_exactly() {
+        for raw in ["2000MB", "1.5GiB", "1"] {
+            let size: ByteSize =
+                toml::from_str::<PsiConfig>(&format!("amount_to_free = \"{raw}\""))
+                    .unwrap()
+                    .amount_to_free
+                    .unwrap();
+            let printed = toml::to_string(&PsiConfig {
+                amount_to_free: Some(size),
+                ..Default::default()
+            })
+            .unwrap();
+            let reparsed: PsiConfig = toml::from_str(&printed).unwrap();
+            assert_eq!(reparsed.amount_to_free, Some(size), "{raw} -> {printed}");
+        }
+    }
+
+    #[test]
+    fn empty_sections_disable_metrics() {
+        assert!(matches!(
+            build("[ram]\n[swap]\n"),
+            Err(ConfigError::EffectiveEmpty)
+        ));
+        let ctx = build("[ram]\nkill_min_free_percent = 5.0\n[swap]\n[psi]\n").unwrap();
+        assert_eq!(ctx.metrics_enabled(), ["ram"]);
+    }
+
+    #[test]
+    fn psi_kill_needs_a_sane_amount() {
+        let base = "[psi]\nkill_max_percent = 80.0\n";
+        assert!(matches!(build(base), Err(ConfigError::PsiConfig(_))));
+        assert!(matches!(
+            build(&format!("{base}amount_to_free = \"0\"\n")),
+            Err(ConfigError::PsiConfig(_))
+        ));
+        assert!(matches!(
+            build(&format!("{base}amount_to_free = \"20GiB\"\n")),
+            Err(ConfigError::PsiConfig(_))
+        ));
+        let ctx = build(&format!("{base}amount_to_free = \"500MB\"\n")).unwrap();
+        let psi = ctx.psi.unwrap();
+        assert_eq!(psi.kill, Some((80.0, 500_000_000)));
+        assert_eq!(psi.check_interval_ms, 10_000);
+    }
+
+    #[test]
+    fn psi_unavailable_is_reported_only_when_configured() {
+        let cfg: Config = toml::from_str("[psi]\nwarn_max_percent = 40.0\n").unwrap();
+        assert!(matches!(
+            cfg.build(GIB, || Err("nope".into())),
+            Err(ConfigError::PsiUnavailable(_))
+        ));
+        let cfg: Config = toml::from_str("[ram]\nkill_min_free_percent = 5.0\n").unwrap();
+        assert!(cfg.build(GIB, || Err("nope".into())).is_ok());
+    }
+
+    #[test]
+    fn out_of_range_values_are_rejected() {
+        let ram = "[ram]\nkill_min_free_percent = 5.0\n";
+        assert!(matches!(
+            build(&format!("check_interval_ms = 50\n{ram}")),
+            Err(ConfigError::OutOfRange {
+                field: "check_interval_ms",
+                ..
+            })
+        ));
+        assert!(matches!(
+            build(&format!("sigterm_wait_ms = 600000\n{ram}")),
+            Err(ConfigError::OutOfRange {
+                field: "sigterm_wait_ms",
+                ..
+            })
+        ));
+        assert!(matches!(
+            build("[ram]\nkill_min_free_percent = 150.0\n"),
+            Err(ConfigError::InvalidPercent(..))
+        ));
+    }
+
+    #[test]
+    fn typos_and_bad_sizes_fail_parsing() {
+        assert!(matches!(
+            build("[ram]\nkill_min_free_percnt = 5.0\n"),
+            Err(ConfigError::FileParse(..))
+        ));
+        assert!(matches!(
+            build("[ram]\nkill_min_free_bytes = \"lots\"\n"),
+            Err(ConfigError::FileParse(..))
+        ));
+        assert!(matches!(
+            build("kill_until = \"forever\"\n[ram]\nkill_min_free_percent = 5.0\n"),
+            Err(ConfigError::FileParse(..))
+        ));
+    }
+
+    #[test]
+    fn bad_patterns_name_the_field() {
+        let err = build("kill_targets = [\"ok\", \"/(/\"]\n[ram]\nkill_min_free_percent = 5.0\n")
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            ConfigError::Pattern {
+                field: "kill_targets",
+                index: 1,
+                ..
+            }
+        ));
     }
 }

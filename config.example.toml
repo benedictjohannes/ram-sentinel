@@ -50,6 +50,13 @@ ignore_targets = [
 # 'highest_oom_score' uses the kernel's own "low-value" ranking.
 kill_strategy = "highest_oom_score"
 
+# How much a RAM/swap/zram-triggered kill sequence frees:
+# 'kill_threshold' (default): just enough to climb back above the kill threshold.
+# 'warn_threshold': enough to climb above the warn threshold too, so warnings stop.
+#                   Falls back to the kill threshold for metrics without a warn threshold.
+# PSI-triggered kills always free [psi] amount_to_free.
+kill_until = "kill_threshold"
+
 # --- RAM, ZRAM & SWAP TRIGGER SYSTEM ---
 # Triggers if Available RAM/Swap falls below these values.
 # LOGIC: Explicit 'bytes' (e.g. "1GB") always OVERRIDES 'percent' (e.g. 5.0).

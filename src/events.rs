@@ -1,11 +1,12 @@
-use byte_unit::Byte;
+//! Structured events: the JSON log contract, compact text, and notification text all come from here.
+
+use crate::policy::{Metric, Unit};
+use byte_unit::{Byte, UnitType};
 use clap::ValueEnum;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::fmt;
 
-// --- Enums ---
-
-#[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Serialize, Deserialize, ValueEnum)]
+#[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Serialize, ValueEnum)]
 #[repr(u8)]
 pub enum LogLevel {
     Error = 1,
@@ -19,13 +20,12 @@ impl LogLevel {
         match v {
             1 => LogLevel::Error,
             2 => LogLevel::Warn,
-            3 => LogLevel::Info,
             4 => LogLevel::Debug,
-            _ => LogLevel::Info, // Safe fallback
+            _ => LogLevel::Info,
         }
     }
 
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             LogLevel::Error => "ERROR",
             LogLevel::Warn => "WARN",
@@ -42,306 +42,374 @@ pub enum LogMode {
     Json = 1,
 }
 
-impl LogMode {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => LogMode::Json,
-            _ => LogMode::Compact,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillOutcome {
+    /// Exited within `sigterm_wait_ms` of SIGTERM.
+    ExitedAfterTerm,
+    /// Needed SIGKILL.
+    Killed,
+    /// Gone before we signalled it.
+    AlreadyGone,
 }
 
-// --- Utility Functions ---
-
-fn format_bytes(bytes: u64) -> String {
-    format!(
-        "{:.2}",
-        Byte::from_u64(bytes).get_appropriate_unit(byte_unit::UnitType::Decimal)
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// The PID now belongs to a different process than the one selected.
+    PidReused,
+    /// The process start time could not be read to confirm identity.
+    IdentityUnverifiable,
+    SignalFailed,
 }
 
-// --- Event Definition ---
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SequenceOutcome {
+    TargetReached,
+    NoCandidates,
+    TooManyFailures,
+}
 
-#[derive(Serialize, Clone)]
-#[serde(tag = "message", rename_all = "snake_case")]
-pub enum SentinelEvent<'a> {
-    // Generic Message Wrapper
-    Message {
-        #[serde(skip)] // We don't need "level" twice in JSON (it's in the root)
+#[derive(Serialize, Clone, Debug)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event<'a> {
+    Log {
+        #[serde(skip)]
         level: LogLevel,
         text: &'a str,
     },
-
     Startup {
-        interval_ms: u64,
+        version: &'a str,
+        pid: u32,
+        metrics_enabled: &'a [&'a str],
+        check_interval_ms: u64,
+        psi_interval_ms: Option<u64>,
+        locked_memory: bool,
+        rss_bytes: u64,
     },
-    Monitor {
-        memory_available_bytes: Option<u64>,
-        memory_available_percent: Option<f64>,
+    Sample {
+        ram_free_bytes: Option<u64>,
+        ram_free_percent: Option<f64>,
         swap_free_bytes: Option<u64>,
         swap_free_percent: Option<f64>,
         zram_free_bytes: Option<u64>,
         zram_free_percent: Option<f64>,
-        psi_pressure: Option<f64>,
+        psi_some_percent: Option<f64>,
+        psi_window_ms: Option<u64>,
     },
-    LowMemoryWarn {
-        available_bytes: u64,
-        available_percent: f64,
-        threshold_type: &'a str,
-        threshold_value: f64,
+    PsiSampleRejected {
+        computed_percent: f64,
+        window_ms: u64,
+        reason: &'a str,
     },
-    LowSwapWarn {
-        free_bytes: u64,
-        free_percent: f64,
-        threshold_type: &'a str,
-        threshold_value: f64,
-    },
-    LowZramWarn {
-        free_bytes: u64,
-        free_percent: f64,
-        threshold_type: &'a str,
-        threshold_value: f64,
-    },
-    PsiPressureWarn {
-        pressure_curr: f64,
+    Warn {
+        metric: Metric,
+        observed: f64,
         threshold: f64,
+        unit: Unit,
+    },
+    WarnSuppressed {
+        metric: Metric,
+        next_allowed_in_ms: u64,
     },
     KillTriggered {
-        trigger: &'a str,
-        observed_value: f64,
-        threshold_value: f64,
-        threshold_type: &'a str,
-        amount_needed: Option<u64>,
+        seq: u64,
+        metric: Metric,
+        observed: f64,
+        threshold: f64,
+        unit: Unit,
+        target_free_bytes: u64,
     },
-    KillCandidateSelected {
+    KillCandidate {
+        seq: u64,
         pid: u32,
-        process_name: &'a str,
+        name: &'a str,
+        match_index: Option<usize>,
         score: u64,
-        rss: u64,
-        match_index: usize,
+        rss_bytes: u64,
+        expected_free_bytes: u64,
     },
-    KillExecuted {
+    KillSignal {
+        seq: u64,
         pid: u32,
-        process_name: &'a str,
-        strategy: &'a str,
-        rss_freed: u64,
+        signal: &'a str,
     },
-    KillSequenceFinished {
-        reason: &'a str,
-    },
-    KillSequenceAborted {
-        reason: &'a str,
-    },
-    KillCandidateIgnored {
+    KillResult {
+        seq: u64,
         pid: u32,
-        reason: &'a str,
+        name: &'a str,
+        outcome: KillOutcome,
+        elapsed_ms: u64,
+    },
+    KillCandidateSkipped {
+        seq: u64,
+        pid: u32,
+        reason: SkipReason,
+        error: Option<&'a str>,
+    },
+    KillSequenceEnd {
+        seq: u64,
+        outcome: SequenceOutcome,
+        killed_count: u32,
+        expected_freed_bytes: u64,
+        duration_ms: u64,
     },
 }
 
-// --- Display Implementation (for Compact Mode) ---
-impl fmt::Display for SentinelEvent<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Event<'_> {
+    pub fn severity(&self) -> LogLevel {
         match self {
-            SentinelEvent::Message { text, .. } => write!(f, "{}", text),
+            Event::Log { level, .. } => *level,
+            Event::Sample { .. } | Event::WarnSuppressed { .. } | Event::KillSignal { .. } => {
+                LogLevel::Debug
+            }
+            Event::Startup { .. }
+            | Event::KillCandidate { .. }
+            | Event::KillResult { .. }
+            | Event::KillCandidateSkipped { .. } => LogLevel::Info,
+            Event::KillSequenceEnd { outcome, .. } => match outcome {
+                SequenceOutcome::TargetReached => LogLevel::Info,
+                _ => LogLevel::Warn,
+            },
+            Event::Warn { .. } | Event::PsiSampleRejected { .. } => LogLevel::Warn,
+            Event::KillTriggered { .. } => LogLevel::Error,
+        }
+    }
 
-            SentinelEvent::Startup { interval_ms } => {
-                write!(f, "ram-sentinel started. Interval: {}ms", interval_ms)
+    /// Desktop notification (summary, icon) for events the user should see.
+    pub fn notification(&self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Event::Warn { metric, .. } => (
+                match metric {
+                    Metric::Ram => "Low Memory Warning",
+                    Metric::Swap => "Low Swap Warning",
+                    Metric::Zram => "Low ZRAM Warning",
+                    Metric::Psi => "Memory Pressure Warning",
+                },
+                "dialog-warning",
+            ),
+            Event::KillTriggered { .. } => ("Kill Sequence Initiated", "process-stop"),
+            Event::KillResult { .. } => ("System Load Shedding", "process-stop"),
+            Event::KillSequenceEnd { outcome, .. }
+                if *outcome != SequenceOutcome::TargetReached =>
+            {
+                ("Kill Sequence Aborted", "dialog-error")
             }
-            SentinelEvent::Monitor {
-                memory_available_bytes,
-                memory_available_percent: _,
-                swap_free_bytes,
-                swap_free_percent: _,
-                zram_free_bytes,
-                zram_free_percent: _,
-                psi_pressure,
-            } => {
-                let avail_str = match memory_available_bytes {
-                    Some(b) => format_bytes(*b),
-                    None => "N/A".to_string(),
-                };
-
-                let swap_str = match swap_free_bytes {
-                    Some(b) => format_bytes(*b),
-                    None => "N/A".to_string(),
-                };
-
-                let zram_str = match zram_free_bytes {
-                    Some(b) => format_bytes(*b),
-                    None => "N/A".to_string(),
-                };
-
-                let psi_str = match psi_pressure {
-                    Some(p) => format!("{:.2}", p),
-                    None => "N/A".to_string(),
-                };
-
-                write!(
-                    f,
-                    "Memory: {} available, Swap: {} available, ZRAM: {} available, PSI: {}",
-                    avail_str, swap_str, zram_str, psi_str
-                )
-            }
-            SentinelEvent::LowMemoryWarn {
-                available_bytes,
-                available_percent,
-                threshold_type,
-                threshold_value,
-            } => {
-                let avail_str = format_bytes(*available_bytes);
-                if *threshold_type == "bytes" {
-                    let thresh_str = format_bytes(*threshold_value as u64);
-                    write!(
-                        f,
-                        "Low RAM: {} available (Limit: {})",
-                        avail_str, thresh_str
-                    )
-                } else {
-                    write!(
-                        f,
-                        "Low RAM: {} ({:.2}%) available (Limit: {:.2}%)",
-                        avail_str, available_percent, threshold_value
-                    )
-                }
-            }
-            SentinelEvent::LowSwapWarn {
-                free_bytes,
-                free_percent,
-                threshold_type,
-                threshold_value,
-            } => {
-                let free_str = format_bytes(*free_bytes);
-                if *threshold_type == "bytes" {
-                    let thresh_str = format_bytes(*threshold_value as u64);
-                    write!(
-                        f,
-                        "Low Swap: {} available (Limit: {})",
-                        free_str, thresh_str
-                    )
-                } else {
-                    write!(
-                        f,
-                        "Low Swap: {} ({:.2}%) available (Limit: {:.2}%)",
-                        free_str, free_percent, threshold_value
-                    )
-                }
-            }
-            SentinelEvent::LowZramWarn {
-                free_bytes,
-                free_percent,
-                threshold_type,
-                threshold_value,
-            } => {
-                let free_str = format_bytes(*free_bytes);
-                if *threshold_type == "bytes" {
-                    let thresh_str = format_bytes(*threshold_value as u64);
-                    write!(
-                        f,
-                        "Low ZRAM: {} available (Limit: {})",
-                        free_str, thresh_str
-                    )
-                } else {
-                    write!(
-                        f,
-                        "Low ZRAM: {} ({:.2}%) available (Limit: {:.2}%)",
-                        free_str, free_percent, threshold_value
-                    )
-                }
-            }
-            SentinelEvent::PsiPressureWarn {
-                pressure_curr,
-                threshold,
-            } => {
-                write!(
-                    f,
-                    "Memory Pressure: {:.2}% (Limit: {:.2}%)",
-                    pressure_curr, threshold
-                )
-            }
-            SentinelEvent::KillTriggered {
-                trigger,
-                observed_value,
-                threshold_value,
-                threshold_type,
+            Event::Log {
+                level: LogLevel::Warn,
                 ..
-            } => {
-                let observed_str = if *threshold_type == "bytes" {
-                    format_bytes(*observed_value as u64)
-                } else {
-                    format!("{:.2}%", observed_value)
-                };
-                let limit_str = if *threshold_type == "bytes" {
-                    format_bytes(*threshold_value as u64)
-                } else {
-                    format!("{:.2}%", threshold_value)
-                };
-                write!(
-                    f,
-                    "Kill Triggered: {} - Observed {} < Limit {}",
-                    trigger, observed_str, limit_str
-                )
-            }
-            SentinelEvent::KillCandidateSelected {
-                process_name,
-                pid,
-                score,
-                rss,
+            } => ("RAM Sentinel Warning", "dialog-warning"),
+            Event::Log {
+                level: LogLevel::Error,
                 ..
-            } => {
-                let rss_str = format_bytes(*rss);
-                write!(
-                    f,
-                    "Selected Target: {} (PID {}). Score: {}, RSS: {}",
-                    process_name, pid, score, rss_str
-                )
-            }
-            SentinelEvent::KillExecuted {
-                process_name,
-                pid,
-                strategy,
-                rss_freed,
-            } => {
-                let rss_str = format_bytes(*rss_freed);
-                write!(
-                    f,
-                    "{} {} (PID {}). Freed: {}",
-                    strategy, process_name, pid, rss_str
-                )
-            }
-            SentinelEvent::KillSequenceFinished { reason } => {
-                write!(f, "Kill Sequence Finished: {}", reason)
-            }
-            SentinelEvent::KillSequenceAborted { reason } => {
-                write!(f, "Kill Sequence Aborted: {}", reason)
-            }
-            SentinelEvent::KillCandidateIgnored { pid, reason } => {
-                write!(f, "Ignored Candidate PID {}: {}", pid, reason)
-            }
+            } => ("RAM Sentinel Error", "dialog-error"),
+            _ => return None,
+        })
+    }
+}
+
+struct Bytes(u64);
+
+impl fmt::Display for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:.2}",
+            Byte::from_u64(self.0).get_appropriate_unit(UnitType::Decimal)
+        )
+    }
+}
+
+struct Opt<T>(Option<T>);
+
+impl<T: fmt::Display> fmt::Display for Opt<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(v) => v.fmt(f),
+            None => f.write_str("N/A"),
         }
     }
 }
 
-impl SentinelEvent<'_> {
-    /// Determines the log severity of the current event.
-    pub fn severity(&self) -> LogLevel {
+struct Pct(f64);
+
+impl fmt::Display for Pct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.2}%", self.0)
+    }
+}
+
+fn metric_name(m: Metric) -> &'static str {
+    match m {
+        Metric::Ram => "RAM",
+        Metric::Swap => "Swap",
+        Metric::Zram => "ZRAM",
+        Metric::Psi => "Memory pressure",
+    }
+}
+
+/// `observed` vs `threshold` in their unit, with the comparison that actually triggered.
+fn write_breach(
+    f: &mut fmt::Formatter<'_>,
+    metric: Metric,
+    observed: f64,
+    threshold: f64,
+    unit: Unit,
+) -> fmt::Result {
+    let name = metric_name(metric);
+    match (metric, unit) {
+        (Metric::Psi, _) => write!(f, "{name} {} > limit {}", Pct(observed), Pct(threshold)),
+        (_, Unit::Bytes) => write!(
+            f,
+            "{name} free {} < limit {}",
+            Bytes(observed as u64),
+            Bytes(threshold as u64)
+        ),
+        (_, Unit::Percent) => {
+            write!(
+                f,
+                "{name} free {} < limit {}",
+                Pct(observed),
+                Pct(threshold)
+            )
+        }
+    }
+}
+
+impl fmt::Display for Event<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // For the generic message, we simply return the contained level
-            SentinelEvent::Message { level, .. } => *level,
-            SentinelEvent::Monitor { .. } => LogLevel::Debug,
-
-            SentinelEvent::Startup { .. }
-            | SentinelEvent::KillCandidateSelected { .. }
-            | SentinelEvent::KillExecuted { .. }
-            | SentinelEvent::KillSequenceFinished { .. }
-            | SentinelEvent::KillSequenceAborted { .. }
-            | SentinelEvent::KillCandidateIgnored { .. } => LogLevel::Info,
-
-            SentinelEvent::LowMemoryWarn { .. }
-            | SentinelEvent::LowSwapWarn { .. }
-            | SentinelEvent::LowZramWarn { .. }
-            | SentinelEvent::PsiPressureWarn { .. } => LogLevel::Warn,
-
-            SentinelEvent::KillTriggered { .. } => LogLevel::Error,
+            Event::Log { text, .. } => f.write_str(text),
+            Event::Startup {
+                version,
+                metrics_enabled,
+                check_interval_ms,
+                locked_memory,
+                rss_bytes,
+                ..
+            } => write!(
+                f,
+                "ram-sentinel {version} started. Monitoring: {}. Interval: {check_interval_ms}ms. Memory locked: {locked_memory}. RSS: {}",
+                metrics_enabled.join(", "),
+                Bytes(*rss_bytes)
+            ),
+            Event::Sample {
+                ram_free_bytes,
+                swap_free_bytes,
+                zram_free_bytes,
+                psi_some_percent,
+                ..
+            } => write!(
+                f,
+                "RAM free: {}, Swap free: {}, ZRAM free: {}, PSI: {}",
+                Opt(ram_free_bytes.map(Bytes)),
+                Opt(swap_free_bytes.map(Bytes)),
+                Opt(zram_free_bytes.map(Bytes)),
+                Opt(psi_some_percent.map(Pct))
+            ),
+            Event::PsiSampleRejected {
+                computed_percent,
+                window_ms,
+                reason,
+            } => write!(
+                f,
+                "Discarded PSI sample {} over {window_ms}ms: {reason}",
+                Pct(*computed_percent)
+            ),
+            Event::Warn {
+                metric,
+                observed,
+                threshold,
+                unit,
+            } => write_breach(f, *metric, *observed, *threshold, *unit),
+            Event::WarnSuppressed {
+                metric,
+                next_allowed_in_ms,
+            } => write!(
+                f,
+                "{} warning suppressed for another {next_allowed_in_ms}ms",
+                metric_name(*metric)
+            ),
+            Event::KillTriggered {
+                seq,
+                metric,
+                observed,
+                threshold,
+                unit,
+                target_free_bytes,
+            } => {
+                write!(f, "[#{seq}] ")?;
+                write_breach(f, *metric, *observed, *threshold, *unit)?;
+                write!(f, ". Freeing {}", Bytes(*target_free_bytes))
+            }
+            Event::KillCandidate {
+                seq,
+                pid,
+                name,
+                match_index,
+                score,
+                rss_bytes,
+                expected_free_bytes,
+            } => write!(
+                f,
+                "[#{seq}] Selected {name} (PID {pid}), target #{}, score {score}, RSS {}, expected to free {}",
+                Opt(*match_index),
+                Bytes(*rss_bytes),
+                Bytes(*expected_free_bytes)
+            ),
+            Event::KillSignal { seq, pid, signal } => {
+                write!(f, "[#{seq}] Sent {signal} to PID {pid}")
+            }
+            Event::KillResult {
+                seq,
+                pid,
+                name,
+                outcome,
+                elapsed_ms,
+            } => {
+                let how = match outcome {
+                    KillOutcome::ExitedAfterTerm => "exited after SIGTERM",
+                    KillOutcome::Killed => "killed with SIGKILL",
+                    KillOutcome::AlreadyGone => "was already gone",
+                };
+                write!(f, "[#{seq}] {name} (PID {pid}) {how} in {elapsed_ms}ms")
+            }
+            Event::KillCandidateSkipped {
+                seq,
+                pid,
+                reason,
+                error,
+            } => {
+                let why = match reason {
+                    SkipReason::PidReused => "PID was reused by another process",
+                    SkipReason::IdentityUnverifiable => "could not verify process identity",
+                    SkipReason::SignalFailed => "signal failed",
+                };
+                write!(f, "[#{seq}] Skipped PID {pid}: {why}")?;
+                match error {
+                    Some(e) => write!(f, " ({e})"),
+                    None => Ok(()),
+                }
+            }
+            Event::KillSequenceEnd {
+                seq,
+                outcome,
+                killed_count,
+                expected_freed_bytes,
+                duration_ms,
+            } => {
+                let how = match outcome {
+                    SequenceOutcome::TargetReached => "target reached",
+                    SequenceOutcome::NoCandidates => "no eligible candidates left",
+                    SequenceOutcome::TooManyFailures => "too many failures",
+                };
+                write!(
+                    f,
+                    "[#{seq}] Kill sequence ended: {how}. Stopped {killed_count} process(es), expected to free {} in {duration_ms}ms",
+                    Bytes(*expected_freed_bytes)
+                )
+            }
         }
     }
 }

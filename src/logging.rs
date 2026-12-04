@@ -1,125 +1,159 @@
-use chrono::Utc;
+//! Emits events to stdout (compact or JSON lines) and, off the main thread, to desktop notifications.
+
+use crate::events::{Event, LogLevel, LogMode};
+use chrono::{SecondsFormat, Utc};
 use notify_rust::Notification;
-use serde_json::json;
+use serde::Serialize;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{LazyLock, OnceLock};
+use std::thread;
+use std::time::Instant;
 
-use crate::events::{LogLevel, LogMode, SentinelEvent};
+static LEVEL: AtomicU8 = AtomicU8::new(LogLevel::Info as u8);
+static MODE: AtomicU8 = AtomicU8::new(LogMode::Compact as u8);
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+static NOTIFIER: OnceLock<SyncSender<Note>> = OnceLock::new();
 
-// Re-export for convenience/backward compatibility of imports
-// pub use crate::events::{LogLevel as Level, LogMode as Mode};
+/// Pending notifications beyond this are dropped rather than queued.
+const NOTIFY_QUEUE: usize = 8;
 
-// --- Module Level State ---
-
-// Atomic storage for thread-safe, lock-free access to configuration
-static CURRENT_LOG_LEVEL: AtomicU8 = AtomicU8::new(3); // Default: INFO (3)
-static CURRENT_LOG_MODE: AtomicU8 = AtomicU8::new(0); // Default: Compact (0)
-
-pub fn set_logging_level(l: LogLevel) {
-    CURRENT_LOG_LEVEL.store(l as u8, Ordering::Relaxed);
+struct Note {
+    summary: &'static str,
+    body: String,
+    icon: &'static str,
 }
 
-pub fn set_logging_mode(m: LogMode) {
-    CURRENT_LOG_MODE.store(m as u8, Ordering::Relaxed);
+pub fn init(level: LogLevel, mode: LogMode) {
+    LEVEL.store(level as u8, Ordering::Relaxed);
+    MODE.store(mode as u8, Ordering::Relaxed);
+    LazyLock::force(&START);
 }
 
-pub fn get_log_level() -> LogLevel {
-    LogLevel::from_u8(CURRENT_LOG_LEVEL.load(Ordering::Relaxed))
+pub fn level() -> LogLevel {
+    LogLevel::from_u8(LEVEL.load(Ordering::Relaxed))
 }
 
-fn get_log_mode() -> LogMode {
-    LogMode::from_u8(CURRENT_LOG_MODE.load(Ordering::Relaxed))
+/// Starts the notification worker. D-Bus calls block until the notification server answers,
+/// which can take seconds when the desktop itself is starved of memory; the worker keeps that
+/// away from monitoring and killing.
+pub fn start_notifier() -> io::Result<()> {
+    let (tx, rx) = mpsc::sync_channel::<Note>(NOTIFY_QUEUE);
+    thread::Builder::new()
+        .name("notifier".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            for note in rx {
+                // Fails when no notification daemon is running; logs already have the event.
+                let _ = Notification::new()
+                    .appname("ram-sentinel")
+                    .summary(note.summary)
+                    .body(&note.body)
+                    .icon(note.icon)
+                    .show();
+            }
+        })?;
+    let _ = NOTIFIER.set(tx);
+    Ok(())
 }
 
-/// Primary entry point for logging/notifying.
-pub fn emit(event: &SentinelEvent<'_>) {
-    // 1. Check Global Log Level (Filtering)
-    // If event severity (e.g., Info=3) is greater than Configured Level (e.g., Warn=2), skip.
-    if event.severity() > get_log_level() {
+pub fn emit(event: &Event<'_>) {
+    if let (Some(tx), Some((summary, icon))) = (NOTIFIER.get(), event.notification()) {
+        let _ = tx.try_send(Note {
+            summary,
+            body: event.to_string(),
+            icon,
+        });
+    }
+
+    let severity = event.severity();
+    if severity > level() {
         return;
     }
+    let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let mut out = io::stdout().lock();
+    // Write errors (closed stdout, full pipe) must never take the daemon down.
+    let _ = if MODE.load(Ordering::Relaxed) == LogMode::Json as u8 {
+        let line = Envelope {
+            ts: &ts,
+            mono_ms: START.elapsed().as_millis() as u64,
+            level: severity.as_str(),
+            event,
+        };
+        serde_json::to_writer(&mut out, &line)
+            .map_err(io::Error::from)
+            .and_then(|_| out.write_all(b"\n"))
+    } else {
+        writeln!(out, "{ts} [{}] {event}", severity.as_str())
+    };
+    let _ = out.flush();
+}
 
-    // 2. Desktop Notification (if applicable)
-    emit_notification(event);
+pub fn log(level: LogLevel, text: &str) {
+    emit(&Event::Log { level, text });
+}
 
-    // 3. Output to Stdout
-    match get_log_mode() {
-        LogMode::Json => log_json(event),
-        LogMode::Compact => log_compact(event),
+#[derive(Serialize)]
+struct Envelope<'a> {
+    ts: &'a str,
+    mono_ms: u64,
+    level: &'static str,
+    #[serde(flatten)]
+    event: &'a Event<'a>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{Metric, Unit};
+
+    fn json(event: &Event) -> serde_json::Value {
+        let line = Envelope {
+            ts: "t",
+            mono_ms: 7,
+            level: event.severity().as_str(),
+            event,
+        };
+        serde_json::to_value(&line).unwrap()
     }
-}
 
-fn log_compact(event: &SentinelEvent<'_>) {
-    // Format: YYYY-MM-DDTHH:MM:SSZ [LEVEL] Message...
-    println!(
-        "{} [{}] {}",
-        Utc::now().to_rfc3339(),
-        event.severity().as_str(),
-        event
-    );
-}
-
-fn log_json(event: &SentinelEvent<'_>) {
-    // We use serde_json::to_value to get the fields of the event
-    let mut log_entry = serde_json::to_value(event).unwrap_or(json!({
-        "event": "SerializationError"
-    }));
-
-    // Flatten metadata into the root object
-    if let Some(map) = log_entry.as_object_mut() {
-        map.insert("timestamp".into(), Utc::now().to_rfc3339().into());
-        map.insert("level".into(), event.severity().as_str().into());
-        match event {
-            SentinelEvent::Message { level: _, text } => {
-                map.insert("message".into(), (*text).into());
-                map.remove("text");
-            }
-            _ => {}
-        }
+    #[test]
+    fn json_lines_carry_envelope_and_tag() {
+        let v = json(&Event::Log {
+            level: LogLevel::Warn,
+            text: "hello",
+        });
+        assert_eq!(
+            v,
+            serde_json::json!({"ts": "t", "mono_ms": 7, "level": "WARN", "event": "log", "text": "hello"})
+        );
     }
 
-    // Write to stdout
-    println!("{}", serde_json::to_string(&log_entry).unwrap());
-}
-
-fn emit_notification(event: &SentinelEvent<'_>) {
-    // Only notify on actual issues or actions, not just Info logs
-    match event {
-        SentinelEvent::LowMemoryWarn { .. }
-        | SentinelEvent::LowSwapWarn { .. }
-        | SentinelEvent::PsiPressureWarn { .. } => {
-            send_notification("Low Memory Warning", &event.to_string(), "dialog-warning");
-        }
-        SentinelEvent::KillExecuted { .. } => {
-            send_notification("System Load Shedding", &event.to_string(), "process-stop");
-        }
-        SentinelEvent::KillTriggered { .. } => {
-            send_notification(
-                "Kill Sequence Initiated",
-                &event.to_string(),
-                "process-stop",
-            );
-        }
-        SentinelEvent::KillSequenceAborted { .. } => {
-            send_notification("Kill Sequence Aborted", &event.to_string(), "dialog-error");
-        }
-        SentinelEvent::Message { level, text, .. } => match level {
-            LogLevel::Warn => {
-                send_notification("Ram Sentinel Warning", *text, "dialog-warning");
-            }
-            LogLevel::Error => {
-                send_notification("Ram Sentinel Error", *text, "dialog-error");
-            }
-            _ => {}
-        },
-        _ => {}
+    #[test]
+    fn unmatched_candidates_serialize_null_tier() {
+        let v = json(&Event::KillCandidate {
+            seq: 1,
+            pid: 2,
+            name: "x",
+            match_index: None,
+            score: 0,
+            rss_bytes: 0,
+            expected_free_bytes: 0,
+        });
+        assert_eq!(v["match_index"], serde_json::Value::Null);
+        assert_eq!(v["event"], "kill_candidate");
     }
-}
 
-fn send_notification(summary: &str, body: &str, icon: &str) {
-    // This fails silently if no notification daemon is running, which is preferred for a background service
-    let _ = Notification::new()
-        .summary(summary)
-        .body(body)
-        .icon(icon)
-        .show();
+    #[test]
+    fn psi_text_uses_greater_than() {
+        let e = Event::Warn {
+            metric: Metric::Psi,
+            observed: 92.0,
+            threshold: 85.0,
+            unit: Unit::Percent,
+        };
+        assert_eq!(e.to_string(), "Memory pressure 92.00% > limit 85.00%");
+        assert_eq!(json(&e)["metric"], "psi");
+    }
 }

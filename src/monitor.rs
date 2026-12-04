@@ -1,346 +1,175 @@
-use crate::{
-    config::{MemoryConfigParsed, RuntimeContext},
-    events::{LogLevel, SentinelEvent},
-    logging::{self, get_log_level},
-    psi::read_psi_total,
-    swap,
-};
+//! Reads the system into a [`Snapshot`] each tick and keeps the little state that needs:
+//! the PSI baseline and the warning debounce.
+
+use crate::config::RuntimeContext;
+use crate::events::{Event, LogLevel};
+use crate::logging;
+use crate::policy::{self, Metric, PsiSample, Snapshot, Usage};
+use crate::procfs::{self, ProcReader};
 use std::time::Instant;
-use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+
+const PSI_PATH: &str = "/proc/pressure/memory";
 
 pub struct Monitor {
-    system: System,
-    last_psi_total: Option<u64>,
-    last_psi_time: Instant,
-    last_warn_time: Option<Instant>,
-    pub ram_bytes: Option<u64>,
-    pub ram_percent: Option<f64>,
-    pub swap_bytes: Option<u64>,
-    pub swap_percent: Option<f64>,
-    pub zram_bytes: Option<u64>,
-    pub zram_percent: Option<f64>,
-    pub psi_pressure: Option<f64>,
-}
-
-pub enum MonitorStatus {
-    Normal,
-    Warn,                         // Event emitted internally
-    Kill(SentinelEvent<'static>), // Main needs the event to decide/log (contains amount_needed)
+    reader: ProcReader,
+    /// Stall total (µs) and the instant it was read.
+    psi_baseline: Option<(u64, Instant)>,
+    last_psi: Option<(f64, u64)>,
+    last_warn: Option<Instant>,
+    meminfo_failed_reported: bool,
+    swaps_failed_reported: bool,
 }
 
 impl Monitor {
-    pub fn new() -> Self {
-        let mut system = System::new_with_specifics(
-            RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
-        );
-        system.refresh_memory();
-
-        let total = Self::read_psi();
-
-        Self {
-            system,
-            last_psi_total: total,
-            last_psi_time: Instant::now(),
-            last_warn_time: None,
-            ram_bytes: None,
-            ram_percent: None,
-            swap_bytes: None,
-            swap_percent: None,
-            zram_bytes: None,
-            zram_percent: None,
-            psi_pressure: None,
+    pub fn new(ctx: &RuntimeContext) -> Self {
+        let mut monitor = Self {
+            reader: ProcReader::new(16 * 1024),
+            psi_baseline: None,
+            last_psi: None,
+            last_warn: None,
+            meminfo_failed_reported: false,
+            swaps_failed_reported: false,
+        };
+        if ctx.psi.is_some() {
+            monitor.reset_psi_baseline();
         }
+        monitor
     }
 
-    pub fn check(&mut self, ctx: &RuntimeContext) -> MonitorStatus {
-        self.system.refresh_memory();
-        let now = Instant::now();
+    pub fn sample(&mut self, ctx: &RuntimeContext) -> Snapshot {
+        let mut snap = Snapshot::default();
 
-        // We use this to store a warning from a higher priority check.
-        // It can be overridden ONLY by a Kill, never by another Warning.
-        let mut pending_warn: Option<SentinelEvent<'static>> = None;
-
-        // Priority 1: RAM (Hard Limit)
-        if let Some(ram_config) = &ctx.ram {
-            let available = self.system.available_memory();
-            let total = self.system.total_memory();
-
-            if total > 0 {
-                let percent_free = (available as f64 / total as f64) * 100.0;
-                self.ram_bytes = Some(available);
-                self.ram_percent = Some(percent_free);
-
-                if let Some((threshold, type_str)) =
-                    check_kill(ram_config, available, percent_free as f32)
-                {
-                    let amount_needed = calc_needed(ram_config, available, total);
-                    return MonitorStatus::Kill(SentinelEvent::KillTriggered {
-                        trigger: "LowMemory",
-                        observed_value: if type_str == "bytes" {
-                            available as f64
-                        } else {
-                            percent_free
-                        },
-                        threshold_value: threshold,
-                        threshold_type: type_str,
-                        amount_needed,
-                    });
-                }
-
-                if let Some((threshold, type_str)) =
-                    check_warn(ram_config, available, percent_free as f32)
-                {
-                    if pending_warn.is_none() {
-                        pending_warn = Some(SentinelEvent::LowMemoryWarn {
-                            available_bytes: available,
-                            available_percent: percent_free,
-                            threshold_type: type_str,
-                            threshold_value: threshold,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Priority 2: Swap (Traditional Disk)
-        let has_swap = ctx.swap.is_some();
-        let has_zram = ctx.zram.is_some();
-        let swap_stats = if has_swap || has_zram {
-            swap::get_aggregated_swap_stats(has_swap, has_zram)
-        } else {
-            swap::AggregatedSwapStats::default()
-        };
-
-        if let Some(swap_config) = &ctx.swap {
-            let free = swap_stats.disk_free;
-            let total = swap_stats.disk_total;
-
-            if total > 0 {
-                let percent_free = (free as f64 / total as f64) * 100.0;
-                self.swap_bytes = Some(free);
-                self.swap_percent = Some(percent_free);
-
-                if let Some((threshold, type_str)) =
-                    check_kill(swap_config, free, percent_free as f32)
-                {
-                    let amount_needed = calc_needed(swap_config, free, total);
-                    return MonitorStatus::Kill(SentinelEvent::KillTriggered {
-                        trigger: "LowSwap",
-                        observed_value: if type_str == "bytes" {
-                            free as f64
-                        } else {
-                            percent_free
-                        },
-                        threshold_value: threshold,
-                        threshold_type: type_str,
-                        amount_needed,
-                    });
-                }
-
-                if let Some((threshold, type_str)) =
-                    check_warn(swap_config, free, percent_free as f32)
-                {
-                    if pending_warn.is_none() {
-                        pending_warn = Some(SentinelEvent::LowSwapWarn {
-                            free_bytes: free,
-                            free_percent: percent_free,
-                            threshold_type: type_str,
-                            threshold_value: threshold,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Priority 3: ZRAM
-        if let Some(zram_config) = &ctx.zram {
-            let free = swap_stats.zram_free;
-            let total = swap_stats.zram_total;
-
-            if total > 0 {
-                let percent_free = (free as f64 / total as f64) * 100.0;
-                self.zram_bytes = Some(free);
-                self.zram_percent = Some(percent_free);
-
-                if let Some((threshold, type_str)) =
-                    check_kill(zram_config, free, percent_free as f32)
-                {
-                    let amount_needed = calc_needed(zram_config, free, total);
-                    return MonitorStatus::Kill(SentinelEvent::KillTriggered {
-                        trigger: "LowZram",
-                        observed_value: if type_str == "bytes" {
-                            free as f64
-                        } else {
-                            percent_free
-                        },
-                        threshold_value: threshold,
-                        threshold_type: type_str,
-                        amount_needed,
-                    });
-                }
-
-                if let Some((threshold, type_str)) =
-                    check_warn(zram_config, free, percent_free as f32)
-                {
-                    if pending_warn.is_none() {
-                        pending_warn = Some(SentinelEvent::LowZramWarn {
-                            free_bytes: free,
-                            free_percent: percent_free,
-                            threshold_type: type_str,
-                            threshold_value: threshold,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Priority 4: PSI
-        if let Some(psi_config) = &ctx.psi {
-            if now.duration_since(self.last_psi_time).as_millis() as u64
-                >= psi_config.check_interval_ms
+        if ctx.ram.is_some() {
+            match self
+                .reader
+                .read("/proc/meminfo")
+                .ok()
+                .and_then(procfs::parse_meminfo)
             {
-                if let Some(current_total) = Self::read_psi() {
-                    // We need previous data to calculate pressure
-                    if let Some(last_total) = self.last_psi_total {
-                        let time_delta_us =
-                            now.duration_since(self.last_psi_time).as_micros() as f64;
-                        let total_delta = (current_total.saturating_sub(last_total)) as f64;
-
-                        let pressure = if time_delta_us > 0.0 {
-                            (total_delta / time_delta_us) * 100.0
-                        } else {
-                            0.0
-                        };
-
-                        // Update State
-                        self.last_psi_total = Some(current_total);
-                        self.last_psi_time = now;
-                        self.psi_pressure = Some(pressure);
-
-                        // Check Kill
-                        if let Some(kill_max) = psi_config.kill_max_percent {
-                            if pressure as f32 > kill_max {
-                                let amount = psi_config.amount_to_free.expect("validated");
-                                return MonitorStatus::Kill(SentinelEvent::KillTriggered {
-                                    trigger: "PsiPressure",
-                                    observed_value: pressure,
-                                    threshold_value: kill_max as f64,
-                                    threshold_type: "percent",
-                                    amount_needed: Some(amount),
-                                });
-                            }
-                        }
-
-                        // Check Warn
-                        if pending_warn.is_none() {
-                            if let Some(warn_max) = psi_config.warn_max_percent {
-                                if pressure as f32 > warn_max {
-                                    pending_warn = Some(SentinelEvent::PsiPressureWarn {
-                                        pressure_curr: pressure,
-                                        threshold: warn_max as f64,
-                                    });
-                                }
-                            }
-                        }
-                    } else {
-                        self.last_psi_total = Some(current_total);
-                        self.last_psi_time = now;
-                    }
+                Some(m) => {
+                    snap.ram = Some(Usage {
+                        free: m.available,
+                        total: m.total,
+                    })
                 }
+                None => report_once(
+                    &mut self.meminfo_failed_reported,
+                    "Cannot read /proc/meminfo; RAM checks skipped.",
+                ),
             }
         }
 
-        // emit heartbeat
-        if get_log_level() >= LogLevel::Debug {
-            logging::emit(&SentinelEvent::Monitor {
-                memory_available_bytes: self.ram_bytes,
-                memory_available_percent: self.ram_percent,
-                swap_free_bytes: self.swap_bytes,
-                swap_free_percent: self.swap_percent,
-                zram_free_bytes: self.zram_bytes,
-                zram_free_percent: self.zram_percent,
-                psi_pressure: self.psi_pressure,
+        if ctx.swap.is_some() || ctx.zram.is_some() {
+            match self
+                .reader
+                .read("/proc/swaps")
+                .ok()
+                .and_then(procfs::parse_swaps)
+            {
+                Some(t) => {
+                    snap.swap = ctx.swap.map(|_| Usage {
+                        free: t.disk_free,
+                        total: t.disk_total,
+                    });
+                    snap.zram = ctx.zram.map(|_| Usage {
+                        free: t.zram_free,
+                        total: t.zram_total,
+                    });
+                }
+                None => report_once(
+                    &mut self.swaps_failed_reported,
+                    "Cannot read /proc/swaps or its format is unexpected; swap/zram checks skipped.",
+                ),
+            }
+        }
+
+        if let Some(psi) = ctx.psi {
+            snap.psi_percent = self.sample_psi(psi.check_interval_ms);
+        }
+
+        if logging::level() >= LogLevel::Debug {
+            logging::emit(&Event::Sample {
+                ram_free_bytes: snap.ram.map(|u| u.free),
+                ram_free_percent: snap.ram.map(|u| u.free_percent()),
+                swap_free_bytes: snap.swap.map(|u| u.free),
+                swap_free_percent: snap.swap.map(|u| u.free_percent()),
+                zram_free_bytes: snap.zram.map(|u| u.free),
+                zram_free_percent: snap.zram.map(|u| u.free_percent()),
+                psi_some_percent: self.last_psi.map(|(p, _)| p),
+                psi_window_ms: self.last_psi.map(|(_, w)| w),
             });
         }
+        snap
+    }
 
-        // Final Decision (Warnings)
-        if let Some(event) = pending_warn {
-            if self.can_warn(ctx) {
-                logging::emit(&event);
-                self.last_warn_time = Some(now);
-                return MonitorStatus::Warn;
+    /// Returns a pressure reading when a full window has elapsed, `None` otherwise.
+    fn sample_psi(&mut self, interval_ms: u64) -> Option<f64> {
+        let Some((prev_total, prev_at)) = self.psi_baseline else {
+            self.reset_psi_baseline();
+            return None;
+        };
+        if (prev_at.elapsed().as_millis() as u64) < interval_ms {
+            return None;
+        }
+        let total = self
+            .reader
+            .read(PSI_PATH)
+            .ok()
+            .and_then(procfs::parse_psi_some_total)?;
+        // Timestamp right after the read: anything between the clock and the read (including
+        // our own stalls under pressure) would skew the window.
+        let now = Instant::now();
+        self.psi_baseline = Some((total, now));
+
+        let window = now.duration_since(prev_at);
+        let window_ms = window.as_millis() as u64;
+        match policy::psi_pressure(prev_total, total, window.as_micros() as u64)? {
+            PsiSample::Valid(pct) => {
+                self.last_psi = Some((pct, window_ms));
+                Some(pct)
+            }
+            PsiSample::Rejected(pct) => {
+                logging::emit(&Event::PsiSampleRejected {
+                    computed_percent: pct,
+                    window_ms,
+                    reason: "stall time exceeds wall time",
+                });
+                None
             }
         }
-
-        MonitorStatus::Normal
     }
 
-    fn can_warn(&self, ctx: &RuntimeContext) -> bool {
-        match self.last_warn_time {
-            Some(last) => {
-                (Instant::now().duration_since(last).as_millis() as u64) >= ctx.warn_reset_ms
+    /// Starts a fresh PSI window, e.g. after a kill so pre-kill stalls don't trigger another one.
+    pub fn reset_psi_baseline(&mut self) {
+        self.psi_baseline = self
+            .reader
+            .read(PSI_PATH)
+            .ok()
+            .and_then(procfs::parse_psi_some_total)
+            .map(|total| (total, Instant::now()));
+    }
+
+    /// Debounces user-facing warnings to one per `warn_reset_ms`.
+    pub fn try_warn(&mut self, ctx: &RuntimeContext, metric: Metric) -> bool {
+        let now = Instant::now();
+        if let Some(last) = self.last_warn {
+            let since = now.duration_since(last).as_millis() as u64;
+            if since < ctx.warn_reset_ms {
+                logging::emit(&Event::WarnSuppressed {
+                    metric,
+                    next_allowed_in_ms: ctx.warn_reset_ms - since,
+                });
+                return false;
             }
-            None => true,
         }
-    }
-
-    fn read_psi() -> Option<u64> {
-        read_psi_total().ok()
+        self.last_warn = Some(now);
+        true
     }
 }
 
-// Helpers returning (threshold_val, type_string)
-fn check_kill(
-    config: &MemoryConfigParsed,
-    free_bytes: u64,
-    free_percent: f32,
-) -> Option<(f64, &'static str)> {
-    if let Some(limit) = config.kill_min_free_bytes {
-        if free_bytes < limit {
-            return Some((limit as f64, "bytes"));
-        }
-        // Strict Priority: If bytes limit exists, ignore percent.
-        return None;
-    }
-    if let Some(limit_percent) = config.kill_min_free_percent {
-        if free_percent < limit_percent {
-            return Some((limit_percent as f64, "percent"));
-        }
-    }
-    None
-}
-
-fn check_warn(
-    config: &MemoryConfigParsed,
-    free_bytes: u64,
-    free_percent: f32,
-) -> Option<(f64, &'static str)> {
-    if let Some(limit) = config.warn_min_free_bytes {
-        if free_bytes < limit {
-            return Some((limit as f64, "bytes"));
-        }
-        return None;
-    }
-    if let Some(limit_percent) = config.warn_min_free_percent {
-        if free_percent < limit_percent {
-            return Some((limit_percent as f64, "percent"));
-        }
-    }
-    None
-}
-
-fn calc_needed(config: &MemoryConfigParsed, current_free: u64, total: u64) -> Option<u64> {
-    let target = if let Some(bytes) = config.kill_min_free_bytes {
-        bytes
-    } else if let Some(percent) = config.kill_min_free_percent {
-        (total as f64 * (percent as f64 / 100.0)) as u64
-    } else {
-        0
-    };
-
-    if target > current_free {
-        Some(target - current_free)
-    } else {
-        None
+fn report_once(reported: &mut bool, text: &str) {
+    if !*reported {
+        *reported = true;
+        logging::log(LogLevel::Error, text);
     }
 }

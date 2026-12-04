@@ -2,29 +2,32 @@ mod config;
 mod config_error;
 mod events;
 mod killer;
-mod logging; // Added
+mod logging;
 mod monitor;
-mod psi;
-mod swap;
+mod policy;
+mod procfs;
 mod system;
-mod utils;
+mod targeting;
 
 use clap::Parser;
-
 use nix::sys::signal::{SigHandler, Signal, signal};
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
-use crate::config::{Config, RuntimeContext};
-use crate::events::{LogLevel, LogMode, SentinelEvent};
+use crate::config::{Config, ConfigSource, RuntimeContext};
+use crate::events::{Event, LogLevel, LogMode};
 use crate::killer::Killer;
-use crate::monitor::{Monitor, MonitorStatus};
-use crate::system::get_systemd_unit; // Added
+use crate::monitor::Monitor;
+use crate::policy::Verdict;
+
+/// Pause after a kill sequence before checking again. `MemAvailable` lags behind process
+/// exits because the kernel folds per-CPU memory counters about once a second; checking
+/// sooner can see stale numbers and kill a victim that wasn't needed.
+const SETTLE_MS: u64 = 1000;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -64,152 +67,165 @@ struct Cli {
     check_config: bool,
 }
 
-fn handle_output(path_arg: Option<PathBuf>, content: &str) {
-    if let Some(path) = path_arg {
-        // Check for '-' to represent stdout piping
-        if path.to_string_lossy() == "-" {
-            println!("{}", content);
-        } else {
-            let msg = format!("Writing content to file: {:?}", path);
-            logging::emit(&SentinelEvent::Message {
-                level: LogLevel::Debug,
-                text: &msg,
-            });
-            match fs::File::create(&path).and_then(|mut file| file.write_all(content.as_bytes())) {
-                Ok(_) => {
-                    let msg = format!("Successfully wrote to {:?}", path);
-                    logging::emit(&SentinelEvent::Message {
-                        level: LogLevel::Debug,
-                        text: &msg,
-                    })
-                }
-                Err(e) => {
-                    let msg = format!("Error writing to file {:?}: {}", path, e);
-                    logging::emit(&SentinelEvent::Message {
-                        level: LogLevel::Error,
-                        text: &msg,
-                    });
-                    exit(1);
-                }
-            }
-        }
+/// Writes `content` to the path, or stdout for "-", then exits.
+fn output_and_exit(path: PathBuf, content: &str) -> ! {
+    if path.as_os_str() == "-" {
+        println!("{content}");
         exit(0);
     }
+    match fs::write(&path, content) {
+        Ok(()) => exit(0),
+        Err(e) => {
+            eprintln!("Error writing to file {path:?}: {e}");
+            exit(1);
+        }
+    }
+}
+
+fn fail_config(e: config_error::ConfigError) -> ! {
+    logging::log(LogLevel::Error, &format!("Configuration Error: {e}"));
+    exit(e.exit_code());
 }
 
 fn main() {
     let args = Cli::parse();
+    logging::init(args.log_level, args.log_format);
 
-    logging::set_logging_mode(args.log_format);
-    logging::set_logging_level(args.log_level);
-
-    // Register signal handlers
-    unsafe {
-        let handler = SigHandler::Handler(handle_shutdown_signal);
-        if let Err(e) = signal(Signal::SIGTERM, handler) {
-            let msg = format!("Failed to register SIGTERM handler: {}", e);
-            logging::emit(&SentinelEvent::Message {
-                level: LogLevel::Error,
-                text: &msg,
-            });
-        }
-        if let Err(e) = signal(Signal::SIGINT, handler) {
-            let msg = format!("Failed to register SIGINT handler: {}", e);
-            logging::emit(&SentinelEvent::Message {
-                level: LogLevel::Error,
-                text: &msg,
-            });
-        }
+    if let Some(path) = args.print_systemd_user_unit {
+        output_and_exit(path, &system::get_systemd_unit());
+    }
+    if let Some(path) = args.print_config {
+        let text = toml::to_string(&Config::sane_defaults()).expect("default config serializes");
+        output_and_exit(path, &text);
     }
 
-    // --- Handle Utility Flags ---
-    if args.print_systemd_user_unit.is_some() {
-        let unit_content: String = get_systemd_unit();
-        handle_output(args.print_systemd_user_unit, &unit_content);
-        return;
-    }
-    if args.print_config.is_some() {
-        let defaults = Config::sane_defaults();
-        let toml_content =
-            toml::to_string(&defaults).expect("FATAL: Failed to serialize default configuration");
-        handle_output(args.print_config, &toml_content);
-        return;
-    }
+    let (config, source) = Config::load(args.config).unwrap_or_else(|e| fail_config(e));
+
     if args.check_config {
-        match Config::load_raw_validated(args.config.clone()) {
-            Ok(config) => {
-                let toml_content = toml::to_string(&config)
-                    .expect("FATAL: Failed to serialize validated configuration");
-                println!("Configuration is valid:");
-                println!("");
-                println!("{}", toml_content);
-                exit(0);
-            }
-            Err(e) => {
-                eprintln!("Configuration Error: {}", e);
-                exit(e.exit_code());
-            }
-        }
-    }
-
-    let ctx = match Config::load(args.config) {
-        Ok(c) => c,
-        Err(e) => {
-            let msg = format!("Configuration Error: {}", e);
-            logging::emit(&SentinelEvent::Message {
-                level: LogLevel::Error,
-                text: &msg,
-            });
+        let text = toml::to_string(&config).expect("validated config serializes");
+        if let Err(e) = config::build_for_this_system(config) {
+            eprintln!("Configuration Error: {e}");
             exit(e.exit_code());
         }
-    };
+        println!("Configuration is valid:\n\n{text}");
+        exit(0);
+    }
 
-    run_loop(ctx, args.no_kill);
+    let ctx = config::build_for_this_system(config).unwrap_or_else(|e| fail_config(e));
+
+    // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+    unsafe {
+        let handler = SigHandler::Handler(handle_shutdown_signal);
+        for sig in [Signal::SIGTERM, Signal::SIGINT] {
+            if let Err(e) = signal(sig, handler) {
+                logging::log(
+                    LogLevel::Error,
+                    &format!("Failed to register {sig} handler: {e}"),
+                );
+            }
+        }
+    }
+
+    if let Err(e) = logging::start_notifier() {
+        logging::log(
+            LogLevel::Error,
+            &format!("Desktop notifications disabled: {e}"),
+        );
+    }
+    // After the notifier thread exists, so its stack is counted now rather than mapped later.
+    let locked_memory = lock_memory();
+
+    match &source {
+        ConfigSource::File(path) => logging::log(
+            LogLevel::Info,
+            &format!("Loaded configuration from {}", path.display()),
+        ),
+        ConfigSource::Defaults => logging::log(
+            LogLevel::Info,
+            "No configuration file found. Using sane defaults.",
+        ),
+    }
+    run_loop(ctx, args.no_kill, locked_memory);
 }
 
-fn run_loop(ctx: RuntimeContext, no_kill: bool) {
-    let mut monitor = Monitor::new();
+/// Keeps every page ram-sentinel touches resident, so it isn't swapped out exactly when it
+/// has to act. `MCL_ONFAULT` locks pages as they are used instead of whole reservations
+/// (thread stacks, allocator arenas), keeping the locked amount to what's actually used.
+fn lock_memory() -> bool {
+    // SAFETY: mlockall has no memory arguments.
+    let rc = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) };
+    if rc == 0 {
+        return true;
+    }
+    let e = std::io::Error::last_os_error();
+    logging::log(
+        LogLevel::Info,
+        &format!(
+            "Memory not locked ({e}); ram-sentinel may be swapped out under pressure. Raise the memlock limit (e.g. LimitMEMLOCK=64M in the service) to enable it."
+        ),
+    );
+    false
+}
+
+fn self_rss_bytes() -> u64 {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+    fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| procfs::parse_statm(&s))
+        .map_or(0, |m| m.resident * page)
+}
+
+fn run_loop(ctx: RuntimeContext, no_kill: bool, locked_memory: bool) {
+    let mut monitor = Monitor::new(&ctx);
     let mut killer = Killer::new();
 
-    logging::emit(&SentinelEvent::Startup {
-        interval_ms: ctx.check_interval_ms,
+    let metrics = ctx.metrics_enabled();
+    logging::emit(&Event::Startup {
+        version: env!("CARGO_PKG_VERSION"),
+        pid: std::process::id(),
+        metrics_enabled: &metrics,
+        check_interval_ms: ctx.check_interval_ms,
+        psi_interval_ms: ctx.psi.map(|p| p.check_interval_ms),
+        locked_memory,
+        rss_bytes: self_rss_bytes(),
     });
 
     while RUNNING.load(Ordering::SeqCst) {
-        match monitor.check(&ctx) {
-            MonitorStatus::Normal => {}
-            MonitorStatus::Warn => {}
-            MonitorStatus::Kill(event) => {
-                logging::emit(&event);
+        let snapshot = monitor.sample(&ctx);
+        let mut pause_ms = ctx.check_interval_ms;
 
-                if no_kill {
-                    logging::emit(&SentinelEvent::Message {
-                        level: LogLevel::Info,
-                        text: "--no-kill active. Skipping kill sequence.",
+        match policy::evaluate(&ctx, &snapshot) {
+            Verdict::Normal => {}
+            Verdict::Warn(b) => {
+                if monitor.try_warn(&ctx, b.metric) {
+                    logging::emit(&Event::Warn {
+                        metric: b.metric,
+                        observed: b.observed,
+                        threshold: b.threshold,
+                        unit: b.unit,
                     });
-                } else {
-                    if let SentinelEvent::KillTriggered { amount_needed, .. } = &event {
-                        if let Some(needed) = *amount_needed {
-                            killer.kill_sequence(&ctx, Some(needed));
-                        } else {
-                            logging::emit(&SentinelEvent::KillSequenceFinished {
-                                reason: "Kill triggered but amount_needed is None/Zero",
-                            });
-                        }
-                    } else {
-                        logging::emit(&SentinelEvent::Message {
-                            level: LogLevel::Error,
-                            text: "Monitor returned non-KillTriggered event in Kill status",
-                        });
-                    }
                 }
             }
+            Verdict::Kill {
+                breach,
+                target_free_bytes,
+            } if no_kill => {
+                // Nothing changes without a kill, so debounce like a warning.
+                if monitor.try_warn(&ctx, breach.metric) {
+                    killer.dry_run(&breach, target_free_bytes);
+                }
+            }
+            Verdict::Kill {
+                breach,
+                target_free_bytes,
+            } => {
+                killer.run(&ctx, &breach, target_free_bytes);
+                monitor.reset_psi_baseline();
+                pause_ms = pause_ms.max(SETTLE_MS);
+            }
         }
-        sleep(Duration::from_millis(ctx.check_interval_ms));
+        sleep(Duration::from_millis(pause_ms));
     }
 
-    logging::emit(&SentinelEvent::Message {
-        level: LogLevel::Info,
-        text: "Exiting ram-sentinel.",
-    });
+    logging::log(LogLevel::Info, "Exiting ram-sentinel.");
 }

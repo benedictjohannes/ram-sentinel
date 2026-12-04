@@ -1,628 +1,535 @@
+//! Finds the best victim in `/proc` and terminates it through a pidfd, repeating until the
+//! requested amount of memory is expected to be free.
+
 use crate::config::{KillStrategy, RuntimeContext};
-use crate::events::SentinelEvent;
+use crate::events::{Event, KillOutcome, LogLevel, SequenceOutcome, SkipReason};
 use crate::logging;
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::{Pid as NixPid, SysconfVar, Uid, sysconf};
-use std::fmt::Write; // For writing to path_buffer / reason_buffer
-use std::fs::{self, File};
-use std::io::{self, Read};
-use std::thread;
-use std::time::Duration;
+use crate::policy::Breach;
+use crate::procfs::{self, ProcReader};
+use crate::targeting::{self, Eligibility, ProcessView};
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
+use std::time::{Duration, Instant};
 
-pub struct Killer {
-    /// Dedicated buffer for cmdline to avoid repeated IO per pattern.
-    cmdline_cache: Vec<u8>,
-    cmdline_len: Option<usize>,
-    /// Dedicated buffer for cgroup to avoid repeated IO per pattern.
-    cgroup_cache: Vec<u8>,
-    cgroup_len: Option<usize>,
-    /// Scratch buffer for transient reads (stat, statm, oom_score, etc.).
-    scratch_buffer: Vec<u8>,
-    path_buffer: String,
-    name_buffer: String,
-    /// Pre-allocated scratch space for dynamic abort/ignore reason strings.
-    /// Formatted with `write!` before being passed as `&str` to SentinelEvent.
-    reason_buffer: String,
-    page_size: u64,
-    /// Buffer to track processes that failed to kill during a single sequence.
-    /// This prevents an unkillable process from stalling the guardian forever.
-    failed_pids: [u32; 64],
-    /// Count of failed kills in the current sequence.
-    failed_count: usize,
-}
+/// Skips (failed signals, reused PIDs) tolerated in one sequence before giving up.
+const MAX_SKIPS: usize = 64;
+/// How long to wait for a SIGKILLed process to finish exiting before moving on.
+const SIGKILL_WAIT_MS: u64 = 2000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Champion {
     pid: u32,
-    score: u64,         // Sorting metric (RSS or OOM Score)
-    rss: u64,           // Actual memory usage in bytes
-    match_index: usize, // 0..N for explicit targets, usize::MAX for non-matches
-    start_time: u64,    // From /proc/[pid]/stat (for safety check)
+    start_time: u64,
+    match_index: Option<usize>,
+    score: u64,
+    rss_bytes: u64,
+    /// Resident memory not shared with others: what killing this process alone releases.
+    expected_free: u64,
+}
+
+pub struct Killer {
+    /// Small /proc files: stat, statm, oom_score, comm, cgroup.
+    reader: ProcReader,
+    cmdline: ProcReader,
+    name: String,
+    cgroup: String,
+    champion_name: String,
+    error_text: String,
+    skipped: Vec<u32>,
+    page_size: u64,
+    uid: u32,
+    seq: u64,
 }
 
 impl Killer {
     pub fn new() -> Self {
-        // Query system page size (default to 4096 if fails)
-        let page_size = match sysconf(SysconfVar::PAGE_SIZE) {
-            Ok(Some(val)) => val as u64,
-            _ => 4096,
-        };
-
+        // SAFETY: plain libc queries without memory arguments.
+        let (page_size, uid) = unsafe { (libc::sysconf(libc::_SC_PAGESIZE), libc::geteuid()) };
         Self {
-            // Pre-allocate AND initialize to ensure pages are physically backed (prevent page faults during OOM)
-            cmdline_cache: vec![0u8; 128 * 1024],
-            cmdline_len: None,
-            cgroup_cache: vec![0u8; 8 * 1024],
-            cgroup_len: None,
-            scratch_buffer: vec![0u8; 64 * 1024],
-            path_buffer: String::with_capacity(256),
-            name_buffer: String::with_capacity(128),
-            reason_buffer: String::with_capacity(256),
-            page_size,
-            failed_pids: [0; 64],
-            failed_count: 0,
+            reader: ProcReader::new(16 * 1024),
+            cmdline: ProcReader::new(128 * 1024),
+            name: String::with_capacity(64),
+            cgroup: String::with_capacity(4096),
+            champion_name: String::with_capacity(64),
+            error_text: String::with_capacity(256),
+            skipped: Vec::with_capacity(MAX_SKIPS),
+            page_size: if page_size > 0 {
+                page_size as u64
+            } else {
+                4096
+            },
+            uid,
+            seq: 0,
         }
     }
 
-    pub fn kill_sequence(&mut self, ctx: &RuntimeContext, mut amount_needed: Option<u64>) {
-        // Zero out the skip buffer and counter at the start of each sequence
-        self.failed_count = 0;
-        self.failed_pids.fill(0);
+    /// `--no-kill`: report what would have started.
+    pub fn dry_run(&mut self, breach: &Breach, target_free_bytes: u64) {
+        self.seq += 1;
+        emit_triggered(self.seq, breach, target_free_bytes);
+        logging::log(LogLevel::Info, "--no-kill active: skipping kill sequence.");
+    }
 
-        loop {
-            self.reason_buffer.clear();
-            // 1. Scan /proc and find the best candidate ("The Champion")
-            let champion_opt = self.find_champion(ctx);
+    pub fn run(&mut self, ctx: &RuntimeContext, breach: &Breach, target_free_bytes: u64) {
+        self.seq += 1;
+        let seq = self.seq;
+        let started = Instant::now();
+        emit_triggered(seq, breach, target_free_bytes);
 
-            let Some(champion) = champion_opt else {
-                self.log_sequence_aborted(format_args!("No eligible kill candidates found!"));
-                break;
+        self.skipped.clear();
+        let mut freed = 0u64;
+        let mut killed_count = 0u32;
+
+        let outcome = loop {
+            let Some(victim) = self.find_champion(ctx) else {
+                break SequenceOutcome::NoCandidates;
             };
-
-            // Fetch name for logging (on-demand, after scan loop)
-            self.get_process_name(champion.pid);
-
-            // Pass &name_buffer directly — zero copy.
-            // NOTE: reason_buffer may also be populated below; they are separate fields so no aliasing.
-            logging::emit(&SentinelEvent::KillCandidateSelected {
-                pid: champion.pid,
-                process_name: &self.name_buffer,
-                score: champion.score,
-                rss: champion.rss,
-                match_index: champion.match_index,
+            logging::emit(&Event::KillCandidate {
+                seq,
+                pid: victim.pid,
+                name: &self.champion_name,
+                match_index: victim.match_index,
+                score: victim.score,
+                rss_bytes: victim.rss_bytes,
+                expected_free_bytes: victim.expected_free,
             });
 
-            // 2. Kill Logic
-            // kill_process needs &mut self (for read_file_into_buffer in identity check),
-            // so we must clone the name first. This single allocation happens only once
-            // per kill iteration — outside the hot discovery loop.
-            let name_owned = self.name_buffer.clone();
-
-            match self.kill_process(ctx, &champion, &name_owned) {
-                KillOutcome::Freed(freed_bytes) => {
-                    if let Some(needed) = amount_needed {
-                        if freed_bytes >= needed {
-                            self.log_sequence_finished(format_args!(
-                                "Freed {} bytes. Target reached.",
-                                freed_bytes
-                            ));
-                            break;
-                        } else {
-                            amount_needed = Some(needed - freed_bytes);
-                            // Continue to kill next candidate
-                        }
-                    } else {
-                        // If no specific amount was requested, stop after one kill
-                        break;
-                    }
-                }
-                KillOutcome::PidReused => {
-                    // The "victim" slot was already filled by a new process.
-                    // This is not a failure — re-run find_champion to pick a fresh target.
-                    logging::emit(&SentinelEvent::KillCandidateIgnored {
-                        pid: champion.pid,
-                        reason: "PID Reuse detected during wait — retrying.",
+            let attempt_started = Instant::now();
+            match self.terminate(ctx, seq, &victim) {
+                Ok(outcome) => {
+                    logging::emit(&Event::KillResult {
+                        seq,
+                        pid: victim.pid,
+                        name: &self.champion_name,
+                        outcome,
+                        elapsed_ms: attempt_started.elapsed().as_millis() as u64,
                     });
-                    continue;
+                    killed_count += 1;
+                    freed += victim.expected_free;
+                    if freed >= target_free_bytes {
+                        break SequenceOutcome::TargetReached;
+                    }
                 }
-                KillOutcome::Failed => {
-                    if self.failed_count < self.failed_pids.len() {
-                        self.failed_pids[self.failed_count] = champion.pid;
-                        self.failed_count += 1;
-
-                        // We use the same reason allocation trick or just static strings to prevent allocations
-                        logging::emit(&SentinelEvent::KillCandidateIgnored {
-                            pid: champion.pid,
-                            reason: "Kill failed with hard error. Skipping process.",
-                        });
-                        continue;
-                    } else {
-                        self.log_sequence_aborted(format_args!(
-                            "Failed to kill victim PID {} ({}). Max failures (64) reached. Aborting.",
-                            champion.pid, name_owned
-                        ));
-                        break;
+                Err(reason) => {
+                    logging::emit(&Event::KillCandidateSkipped {
+                        seq,
+                        pid: victim.pid,
+                        reason,
+                        error: (!self.error_text.is_empty()).then_some(self.error_text.as_str()),
+                    });
+                    // A reused PID is a new process that may deserve its own evaluation;
+                    // anything else is excluded for the rest of this sequence.
+                    if reason != SkipReason::PidReused {
+                        self.skipped.push(victim.pid);
+                    }
+                    if self.skipped.len() >= MAX_SKIPS {
+                        break SequenceOutcome::TooManyFailures;
                     }
                 }
             }
-        }
+        };
+
+        logging::emit(&Event::KillSequenceEnd {
+            seq,
+            outcome,
+            killed_count,
+            expected_freed_bytes: freed,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
     }
 
-    fn get_process_name(&mut self, pid: u32) {
-        self.name_buffer.clear();
-        if self.read_file_into_scratch(pid, "comm").is_ok() {
-            if let Ok(s) = std::str::from_utf8(&self.scratch_buffer) {
-                self.name_buffer.push_str(s.trim());
-            } else {
-                self.name_buffer.push_str("unknown");
-            }
-        } else {
-            self.name_buffer.push_str("unknown");
-        }
-    }
-
-    /// The "Hunter" Loop: Scans /proc manually to find the best kill candidate
-    /// This avoids large allocations by reusing internal buffers.
+    /// Scans `/proc` for the highest-priority eligible process. Processes whose cmdline,
+    /// name or (when needed) cgroup can't be read are skipped: they can't be matched against
+    /// `ignore_targets`, so they can't be shown to be safe to kill.
     fn find_champion(&mut self, ctx: &RuntimeContext) -> Option<Champion> {
-        let current_uid = Uid::effective();
-        let is_root = current_uid.is_root();
         let my_pid = std::process::id();
+        let is_root = self.uid == 0;
+        let needs_cgroup = ctx.targets.needs_cgroup();
+        let mut champion: Option<Champion> = None;
 
-        let mut current_champion: Option<Champion> = None;
-
-        // Manual /proc implementation using std::fs::read_dir
         let entries = match fs::read_dir("/proc") {
-            Ok(iter) => iter,
+            Ok(entries) => entries,
             Err(e) => {
-                let _ = write!(self.reason_buffer, "Failed to read /proc: {}", e);
+                self.error_text.clear();
+                let _ = write!(self.error_text, "Cannot read /proc: {e}");
+                logging::log(LogLevel::Error, &self.error_text);
                 return None;
             }
         };
 
-        for entry in entries {
-            if let Ok(entry) = entry {
-                // Get filename (PID)
-                let file_name = entry.file_name();
-                let file_name_str = match file_name.to_str() {
-                    Some(s) => s,
-                    None => continue,
-                };
-
-                // Filter 1: Must be PID (numeric)
-                let pid: u32 = match file_name_str.parse() {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
-
-                // Filter 2: Never kill self
-                if pid == my_pid {
-                    continue;
-                }
-
-                // Filter 3: Skip pids that failed to be killed earlier in this sequence
-                let mut is_failed = false;
-                for i in 0..self.failed_count {
-                    if self.failed_pids[i] == pid {
-                        is_failed = true;
-                        break;
-                    }
-                }
-                if is_failed {
-                    continue;
-                }
-
-                // Filter 4: Ownership Check (if not root)
-                if !is_root {
-                    use std::os::unix::fs::MetadataExt;
-                    if let Ok(meta) = entry.metadata() {
-                        if meta.uid() != current_uid.as_raw() {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-                }
-
-                // ---------------------------------------------------------
-                // Analyze Process (Cgroup & Cmdline Matching)
-                // ---------------------------------------------------------
-
-                // RESET CACHES PER PID
-                self.cmdline_len = None;
-                self.cgroup_len = None;
-
-                // Check Ignored
-                let mut ignored = false;
-                for pat in &ctx.ignore_targets_regex {
-                    if self.matches_target(pid, pat) {
-                        ignored = true;
-                        break;
-                    }
-                }
-                if ignored {
-                    continue;
-                }
-
-                // Calculate Match Index
-                let mut match_index = usize::MAX;
-                for (idx, pat) in ctx.kill_targets_regex.iter().enumerate() {
-                    if let Some(champ) = &current_champion {
-                        // Current process has lower kill_target priority than current champion
-                        if idx > champ.match_index {
-                            // skip this process
-                            break;
-                        }
-                    }
-
-                    if self.matches_target(pid, pat) {
-                        match_index = idx;
-                        break;
-                    }
-                }
-
-                if match_index == usize::MAX
-                    && !ctx.kill_targets_regex.is_empty()
-                    && !ctx.allow_kill_outside_targets
-                {
-                    continue;
-                }
-
-                // Targeting Strategy 2:
-                // If we already have a champion with a lower kill_targets match index, skip.
-                if let Some(champ) = &current_champion {
-                    if match_index > champ.match_index {
-                        continue;
-                    }
-                }
-
-                // B. Resource Check: Read RSS when the process is still alive.
-                let mut rss = 0;
-                if self.read_file_into_scratch(pid, "statm").is_ok() {
-                    if let Ok(s) = std::str::from_utf8(&self.scratch_buffer) {
-                        let mut parts = s.split_whitespace();
-                        if let (Some(_total), Some(res)) = (parts.next(), parts.next()) {
-                            if let Ok(pages) = res.parse::<u64>() {
-                                rss = pages * self.page_size;
-                            }
-                        }
-                    }
-                }
-
-                // C. Calculate Score
-                let score = match ctx.kill_strategy {
-                    KillStrategy::LargestRss => rss,
-                    KillStrategy::HighestOomScore => {
-                        let mut s = 0;
-                        if self.read_file_into_scratch(pid, "oom_score").is_ok() {
-                            if let Ok(st) = std::str::from_utf8(&self.scratch_buffer) {
-                                if let Ok(val) = st.trim().parse::<i32>() {
-                                    // oom_score can be negative (e.g. -1000 for exempt).
-                                    // Clamp to 0 to avoid massive wrap-around when casting to u64.
-                                    s = if val < 0 { 0 } else { val as u64 };
-                                }
-                            }
-                        }
-                        s
-                    }
-                };
-
-                // Final Comparison vs Current Champion.
-                // At this point match_index <= champ.match_index (ensured by early skip above).
-                // If equal index, only promote if this candidate has a strictly higher score.
-                if let Some(champ) = &current_champion {
-                    if match_index == champ.match_index && score <= champ.score {
-                        continue;
-                    }
-                    // If match_index < champ.match_index: implicit promotion (fall through).
-                }
-
-                // D. Become the Champion (Read stat for Start Time)
-                // Field 22 (starttime) in /proc/[pid]/stat. After splitting on ") " (which
-                // skips past the comm field), the remaining fields are 0-indexed as:
-                // 0=state, 1=ppid, ..., 19=starttime.
-                if self.read_file_into_scratch(pid, "stat").is_ok() {
-                    if let Ok(s) = std::str::from_utf8(&self.scratch_buffer) {
-                        if let Some((_, after_comm)) = s.rsplit_once(") ") {
-                            if let Some(start_time_str) = after_comm.split_whitespace().nth(19) {
-                                if let Ok(st) = start_time_str.parse::<u64>() {
-                                    current_champion = Some(Champion {
-                                        pid,
-                                        score,
-                                        rss,
-                                        match_index,
-                                        start_time: st,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == my_pid || self.skipped.contains(&pid) {
+                continue;
             }
-        }
-
-        current_champion
-    }
-
-    fn matches_target(&mut self, pid: u32, target: &crate::config::TargetPattern) -> bool {
-        // 1. Cgroup Check (Short-circuit)
-        if let Some(cgroup_pat) = &target.cgroup {
-            if self.cgroup_len.is_none() {
-                // Lazy load cgroup
-                self.path_buffer.clear();
-                let _ = write!(self.path_buffer, "/proc/{}/cgroup", pid);
-                if let Ok(mut f) = File::open(&self.path_buffer) {
-                    let capacity = self.cgroup_cache.capacity();
-                    self.cgroup_cache.resize(capacity, 0);
-                    if let Ok(n) = f.read(&mut self.cgroup_cache) {
-                        self.cgroup_cache.truncate(n);
-                        self.cgroup_len = Some(n);
-                    } else {
-                        self.cgroup_cache.truncate(0);
-                        self.cgroup_len = Some(0);
-                    }
-                } else {
-                    self.cgroup_len = Some(0);
+            if !is_root {
+                match entry.metadata() {
+                    Ok(meta) if meta.uid() == self.uid => {}
+                    _ => continue,
                 }
             }
 
-            let len = self.cgroup_len.unwrap_or(0);
+            // Identity: cmdline (empty for kernel threads and zombies), name, cgroup.
+            let Ok(raw) = self.cmdline.read_pid_bytes(pid, "cmdline") else {
+                continue;
+            };
+            let len = procfs::normalize_cmdline(raw);
             if len == 0 {
-                return false;
+                continue;
+            }
+            let cmdline = procfs::utf8_prefix(&raw[..len]);
+
+            self.name.clear();
+            match self.reader.read_pid(pid, "comm") {
+                Ok(comm) if !comm.trim().is_empty() => self.name.push_str(comm.trim()),
+                _ => continue,
             }
 
-            if let Ok(s) = std::str::from_utf8(&self.cgroup_cache[..len]) {
-                // Find the cgroup v2 unified hierarchy line (starts with "0::")
-                let mut v2_path = None;
-                for line in s.lines() {
-                    if let Some(p) = line.strip_prefix("0::") {
-                        // Found cgroup v2. Normalize empty path to "/" (root)
-                        v2_path = Some(if p.is_empty() { "/" } else { p });
-                        break;
+            self.cgroup.clear();
+            if needs_cgroup {
+                match self
+                    .reader
+                    .read_pid(pid, "cgroup")
+                    .ok()
+                    .and_then(procfs::parse_cgroup_v2_path)
+                {
+                    Some(path) => self.cgroup.push_str(path),
+                    None => continue,
+                }
+            }
+
+            let view = ProcessView {
+                name: &self.name,
+                cmdline,
+                cgroup: needs_cgroup.then_some(self.cgroup.as_str()),
+            };
+            let Eligibility::Candidate { match_index } = ctx.targets.classify(&view) else {
+                continue;
+            };
+            if let Some(c) = &champion
+                && targeting::compare_tier(match_index, c.match_index).is_gt()
+            {
+                continue;
+            }
+
+            // Resources and score.
+            let Some(statm) = self
+                .reader
+                .read_pid(pid, "statm")
+                .ok()
+                .and_then(procfs::parse_statm)
+            else {
+                continue;
+            };
+            let rss_bytes = statm.resident * self.page_size;
+            let expected_free = statm.resident.saturating_sub(statm.shared) * self.page_size;
+            let score = match ctx.kill_strategy {
+                KillStrategy::LargestRss => rss_bytes,
+                KillStrategy::HighestOomScore => {
+                    match self
+                        .reader
+                        .read_pid(pid, "oom_score")
+                        .ok()
+                        .and_then(procfs::parse_oom_score)
+                    {
+                        Some(s) => s,
+                        None => continue,
                     }
                 }
-
-                let Some(path) = v2_path else {
-                    // Cgroup v2 hierarchy entry not found for this process.
-                    return false;
-                };
-
-                if !cgroup_pat.matches(path.trim()) {
-                    return false;
-                }
-            } else {
-                return false;
+            };
+            if let Some(c) = &champion
+                && !targeting::beats((match_index, score), (c.match_index, c.score))
+            {
+                continue;
             }
-        }
 
-        // 2. Cmdline Check
-        if self.cmdline_len.is_none() {
-            // Lazy load cmdline
-            self.path_buffer.clear();
-            let _ = write!(self.path_buffer, "/proc/{}/cmdline", pid);
-            if let Ok(mut f) = File::open(&self.path_buffer) {
-                let capacity = self.cmdline_cache.capacity();
-                self.cmdline_cache.resize(capacity, 0);
-                if let Ok(n) = f.read(&mut self.cmdline_cache) {
-                    // Replace nulls with spaces for matching ONLY ONCE per process
-                    for b in self.cmdline_cache[..n].iter_mut() {
-                        if *b == 0 {
-                            *b = 32;
-                        }
-                    }
-                    self.cmdline_cache.truncate(n);
-                    self.cmdline_len = Some(n);
-                } else {
-                    self.cmdline_cache.truncate(0);
-                    self.cmdline_len = Some(0);
-                }
-            } else {
-                self.cmdline_len = Some(0);
-            }
+            let Some(start_time) = self
+                .reader
+                .read_pid(pid, "stat")
+                .ok()
+                .and_then(procfs::parse_stat_start_time)
+            else {
+                continue;
+            };
+            champion = Some(Champion {
+                pid,
+                start_time,
+                match_index,
+                score,
+                rss_bytes,
+                expected_free,
+            });
+            self.champion_name.clear();
+            self.champion_name.push_str(&self.name);
         }
-
-        let len = self.cmdline_len.unwrap_or(0);
-        if len == 0 {
-            return false;
-        }
-
-        if let Ok(s) = std::str::from_utf8(&self.cmdline_cache[..len]) {
-            return target.cmdline.matches(s);
-        }
-
-        false
+        champion
     }
 
-    fn read_file_into_scratch(&mut self, pid: u32, file: &str) -> std::io::Result<usize> {
-        self.path_buffer.clear();
-        write!(self.path_buffer, "/proc/{}/{}", pid, file).unwrap();
-
-        let mut f = File::open(&self.path_buffer)?;
-
-        self.scratch_buffer.clear();
-        let capacity = self.scratch_buffer.capacity();
-
-        // We zero the buffer to prevent stale data. Tradeoff to avoid unsafe set_len.
-        self.scratch_buffer.resize(capacity, 0);
-
-        let bytes_read = match f.read(&mut self.scratch_buffer) {
-            Ok(n) => n,
-            Err(e) => {
-                self.scratch_buffer.clear();
-                return Err(e);
-            }
+    /// SIGTERM, wait for exit up to `sigterm_wait_ms`, then SIGKILL. The pidfd pins the exact
+    /// process once its start time is confirmed, so the PID can't be reused under us.
+    fn terminate(
+        &mut self,
+        ctx: &RuntimeContext,
+        seq: u64,
+        victim: &Champion,
+    ) -> Result<KillOutcome, SkipReason> {
+        self.error_text.clear();
+        let pidfd = match pidfd_open(victim.pid) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(KillOutcome::AlreadyGone),
+            Err(e) => return Err(self.fail(SkipReason::SignalFailed, &e)),
         };
 
-        // Truncate to exactly what was read so all subsequent slice access is correct.
-        self.scratch_buffer.truncate(bytes_read);
-
-        Ok(bytes_read)
-    }
-
-    fn verify_identity(&mut self, pid: u32, expected_st: u64) -> IdentityCheck {
-        match self.read_file_into_scratch(pid, "stat") {
-            Ok(_) => {
-                let verified = match std::str::from_utf8(&self.scratch_buffer) {
-                    Ok(s) => s
-                        .rsplit_once(") ")
-                        .and_then(|(_, after_comm)| after_comm.split_whitespace().nth(19))
-                        .and_then(|st_str| st_str.parse::<u64>().ok())
-                        .map(|new_st| new_st == expected_st),
-                    Err(_) => None,
-                };
-
-                match verified {
-                    Some(true) => IdentityCheck::Match,
-                    Some(false) => IdentityCheck::PidReused,
-                    None => {
-                        let _ = write!(
-                            self.reason_buffer,
-                            "Failed to verify process identity for PID {} (parse error).",
-                            pid
-                        );
-                        IdentityCheck::Error
-                    }
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => IdentityCheck::ProcessGone,
-            Err(e) => {
-                let _ = write!(
-                    self.reason_buffer,
-                    "Failed to verify process identity for PID {} ({}).",
-                    pid, e
-                );
-                IdentityCheck::Error
-            }
-        }
-    }
-
-    fn kill_process(&mut self, ctx: &RuntimeContext, victim: &Champion, name: &str) -> KillOutcome {
-        let nix_pid = NixPid::from_raw(victim.pid as i32);
-
-        // 1. Initial Identity Check: Ensure it hasn't been reused since the scan
-        match self.verify_identity(victim.pid, victim.start_time) {
-            IdentityCheck::Match => {}
-            IdentityCheck::PidReused => return KillOutcome::PidReused,
-            IdentityCheck::ProcessGone => {
-                logging::emit(&SentinelEvent::KillExecuted {
-                    pid: victim.pid,
-                    process_name: name,
-                    strategy: "Already exited",
-                    rss_freed: victim.rss,
-                });
-                return KillOutcome::Freed(victim.rss);
-            }
-            IdentityCheck::Error => return KillOutcome::Failed,
+        match self.reader.read_pid(victim.pid, "stat") {
+            Ok(stat) => match procfs::parse_stat_start_time(stat) {
+                Some(st) if st == victim.start_time => {}
+                Some(_) => return Err(SkipReason::PidReused),
+                None => return Err(SkipReason::IdentityUnverifiable),
+            },
+            Err(e) if is_gone(&e) => return Ok(KillOutcome::AlreadyGone),
+            Err(e) => return Err(self.fail(SkipReason::IdentityUnverifiable, &e)),
         }
 
-        // 2. Send SIGTERM
-        match kill(nix_pid, Signal::SIGTERM) {
-            Ok(_) => {}
-            Err(nix::errno::Errno::ESRCH) => {
-                // Process already gone — treat as success.
-                logging::emit(&SentinelEvent::KillExecuted {
-                    pid: victim.pid,
-                    process_name: name,
-                    strategy: "SIGTERM (immediate exit)",
-                    rss_freed: victim.rss,
-                });
-                return KillOutcome::Freed(victim.rss);
-            }
-            Err(e) => {
-                let _ = write!(
-                    self.reason_buffer,
-                    "Failed to send SIGTERM to {}: {}",
-                    victim.pid, e
-                );
-                return KillOutcome::Failed;
-            }
+        match pidfd_send_signal(&pidfd, libc::SIGTERM) {
+            Ok(()) => {}
+            Err(e) if is_gone(&e) => return Ok(KillOutcome::AlreadyGone),
+            Err(e) => return Err(self.fail(SkipReason::SignalFailed, &e)),
         }
-
-        thread::sleep(Duration::from_millis(ctx.sigterm_wait_ms));
-
-        // 3. Second Identity Check: Ensure it hasn't been reused during the SIGTERM wait
-        match self.verify_identity(victim.pid, victim.start_time) {
-            IdentityCheck::Match => {}
-            IdentityCheck::PidReused => return KillOutcome::PidReused,
-            IdentityCheck::ProcessGone => {
-                // Process GONE — SIGTERM was enough.
-                logging::emit(&SentinelEvent::KillExecuted {
-                    pid: victim.pid,
-                    process_name: name,
-                    strategy: "SIGTERM",
-                    rss_freed: victim.rss,
-                });
-                return KillOutcome::Freed(victim.rss);
-            }
-            IdentityCheck::Error => return KillOutcome::Failed,
-        }
-
-        // 4. SIGKILL
-        match kill(nix_pid, Signal::SIGKILL) {
-            Ok(_) => {}
-            Err(nix::errno::Errno::ESRCH) => {
-                // Process died between SIGTERM wait and SIGKILL — that's fine.
-                logging::emit(&SentinelEvent::KillExecuted {
-                    pid: victim.pid,
-                    process_name: name,
-                    strategy: "SIGTERM (late exit)",
-                    rss_freed: victim.rss,
-                });
-                return KillOutcome::Freed(victim.rss);
-            }
-            Err(e) => {
-                let _ = write!(
-                    self.reason_buffer,
-                    "Failed to send SIGKILL to {}: {}",
-                    victim.pid, e
-                );
-                return KillOutcome::Failed;
-            }
-        }
-
-        logging::emit(&SentinelEvent::KillExecuted {
+        logging::emit(&Event::KillSignal {
+            seq,
             pid: victim.pid,
-            process_name: name,
-            strategy: "SIGKILL",
-            rss_freed: victim.rss,
+            signal: "SIGTERM",
         });
-        KillOutcome::Freed(victim.rss)
+        if wait_for_exit(&pidfd, ctx.sigterm_wait_ms) {
+            return Ok(KillOutcome::ExitedAfterTerm);
+        }
+
+        match pidfd_send_signal(&pidfd, libc::SIGKILL) {
+            Ok(()) => {}
+            Err(e) if is_gone(&e) => return Ok(KillOutcome::ExitedAfterTerm),
+            Err(e) => return Err(self.fail(SkipReason::SignalFailed, &e)),
+        }
+        logging::emit(&Event::KillSignal {
+            seq,
+            pid: victim.pid,
+            signal: "SIGKILL",
+        });
+        if !wait_for_exit(&pidfd, SIGKILL_WAIT_MS) {
+            self.error_text.clear();
+            let _ = write!(
+                self.error_text,
+                "PID {} still exiting {SIGKILL_WAIT_MS}ms after SIGKILL (likely in uninterruptible I/O)",
+                victim.pid
+            );
+            logging::log(LogLevel::Warn, &self.error_text);
+        }
+        Ok(KillOutcome::Killed)
     }
 
-    /// Internal helper to format a reason into `reason_buffer` and emit a `KillSequenceFinished` event.
-    fn log_sequence_finished(&mut self, args: std::fmt::Arguments) {
-        if self.reason_buffer.is_empty() {
-            let _ = self.reason_buffer.write_fmt(args);
-        }
-        logging::emit(&SentinelEvent::KillSequenceFinished {
-            reason: &self.reason_buffer,
-        });
-    }
-
-    /// Internal helper to format a reason into `reason_buffer` and emit a `KillSequenceAborted` event.
-    fn log_sequence_aborted(&mut self, args: std::fmt::Arguments) {
-        if self.reason_buffer.is_empty() {
-            let _ = self.reason_buffer.write_fmt(args);
-        }
-        logging::emit(&SentinelEvent::KillSequenceAborted {
-            reason: &self.reason_buffer,
-        });
+    fn fail(&mut self, reason: SkipReason, e: &io::Error) -> SkipReason {
+        self.error_text.clear();
+        let _ = write!(self.error_text, "{e}");
+        reason
     }
 }
 
-enum IdentityCheck {
-    Match,
-    PidReused,
-    ProcessGone,
-    Error,
+fn emit_triggered(seq: u64, breach: &Breach, target_free_bytes: u64) {
+    logging::emit(&Event::KillTriggered {
+        seq,
+        metric: breach.metric,
+        observed: breach.observed,
+        threshold: breach.threshold,
+        unit: breach.unit,
+        target_free_bytes,
+    });
 }
 
-/// Result of a single kill attempt.
-enum KillOutcome {
-    /// Signal delivered; `u64` is the RSS we expect to be freed.
-    Freed(u64),
-    /// The target PID was reused by a new process before we could kill it.
-    /// Caller should re-run find_champion instead of aborting.
-    PidReused,
-    /// A fatal error occurred (permission denied, etc.); caller should abort.
-    Failed,
+fn is_gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a pid and flags; on success it returns a new fd we own.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is a freshly opened descriptor not owned elsewhere.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn pidfd_send_signal(fd: &OwnedFd, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: valid pidfd, null siginfo (kernel fills in a default one), no flags.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Waits until the process exits (pidfd becomes readable) or the timeout passes.
+fn wait_for_exit(fd: &OwnedFd, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, remaining.min(i32::MAX as u128) as i32) };
+        if rc > 0 {
+            return true;
+        }
+        if rc == 0 {
+            return false;
+        }
+        // EINTR (e.g. our own SIGTERM handler): retry with the remaining time.
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::policy::{Metric, Unit};
+    use std::process::{Child, Command};
+
+    fn ctx(marker: &str, sigterm_wait_ms: u64) -> RuntimeContext {
+        let text = format!(
+            "kill_targets = [\"{marker}\"]\nignore_targets = []\nsigterm_wait_ms = {sigterm_wait_ms}\nkill_strategy = \"largest_rss\"\n[ram]\nkill_min_free_percent = 1.0\n"
+        );
+        toml::from_str::<Config>(&text)
+            .unwrap()
+            .build(1 << 30, || Ok(()))
+            .unwrap()
+    }
+
+    fn breach() -> Breach {
+        Breach {
+            metric: Metric::Ram,
+            observed: 0.5,
+            threshold: 1.0,
+            unit: Unit::Percent,
+        }
+    }
+
+    /// `sh -c 'exec sleep <marker>'`, optionally ignoring SIGTERM (ignored dispositions
+    /// survive exec). The marker makes the process unique to this test.
+    fn spawn(marker: &str, ignore_term: bool) -> Child {
+        let trap = if ignore_term { "trap '' TERM; " } else { "" };
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("{trap}exec sleep {marker}"))
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_until_exec(child: &Child, marker: &str) {
+        let path = format!("/proc/{}/cmdline", child.id());
+        for _ in 0..200 {
+            if fs::read(&path).is_ok_and(|c| String::from_utf8_lossy(&c).starts_with("sleep")) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("child for {marker} never exec'd sleep");
+    }
+
+    #[test]
+    fn selects_marked_process_and_sigterm_suffices() {
+        let marker = "31.4159261";
+        let mut child = spawn(marker, false);
+        wait_until_exec(&child, marker);
+
+        let ctx = ctx(marker, 5000);
+        let mut killer = Killer::new();
+        let champ = killer
+            .find_champion(&ctx)
+            .expect("marked child is a candidate");
+        assert_eq!(champ.pid, child.id());
+        assert_eq!(champ.match_index, Some(0));
+
+        let started = Instant::now();
+        assert_eq!(
+            killer.terminate(&ctx, 1, &champ),
+            Ok(KillOutcome::ExitedAfterTerm)
+        );
+        // Polling the pidfd returns on exit instead of sleeping the full sigterm_wait_ms.
+        assert!(started.elapsed() < Duration::from_millis(2000));
+        assert!(child.wait().is_ok());
+    }
+
+    #[test]
+    fn escalates_to_sigkill_when_sigterm_is_ignored() {
+        let marker = "31.4159262";
+        let mut child = spawn(marker, true);
+        wait_until_exec(&child, marker);
+
+        let ctx = ctx(marker, 200);
+        let mut killer = Killer::new();
+        let champ = killer.find_champion(&ctx).unwrap();
+        assert_eq!(killer.terminate(&ctx, 1, &champ), Ok(KillOutcome::Killed));
+        let status = child.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn stale_start_time_is_reported_as_pid_reuse() {
+        let marker = "31.4159263";
+        let mut child = spawn(marker, false);
+        wait_until_exec(&child, marker);
+
+        let ctx = ctx(marker, 200);
+        let mut killer = Killer::new();
+        let mut champ = killer.find_champion(&ctx).unwrap();
+        champ.start_time += 1;
+        assert_eq!(
+            killer.terminate(&ctx, 1, &champ),
+            Err(SkipReason::PidReused)
+        );
+        // Untouched: still running.
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn sequence_stops_when_no_candidates_remain() {
+        let marker = "31.4159264";
+        let mut child = spawn(marker, false);
+        wait_until_exec(&child, marker);
+
+        // Asks for far more than a sleep process holds: kills it, then runs out of candidates.
+        let ctx = ctx(marker, 2000);
+        let mut killer = Killer::new();
+        killer.run(&ctx, &breach(), u64::MAX);
+        assert!(child.wait().is_ok());
+        assert!(killer.find_champion(&ctx).is_none());
+    }
 }
