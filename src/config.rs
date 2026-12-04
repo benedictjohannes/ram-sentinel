@@ -2,6 +2,7 @@
 //! [`RuntimeContext`] the daemon runs with.
 
 use crate::config_error::ConfigError;
+use crate::policy::PsiSignal;
 use crate::procfs;
 use crate::targeting::{self, Targets};
 use byte_unit::Byte;
@@ -77,6 +78,10 @@ pub struct MemoryConfig {
 pub struct PsiConfig {
     pub warn_max_percent: Option<f32>,
     pub kill_max_percent: Option<f32>,
+    /// Stall counter `warn_max_percent` applies to (default `some`).
+    pub warn_signal: Option<PsiSignal>,
+    /// Stall counter `kill_max_percent` applies to (default `some`).
+    pub kill_signal: Option<PsiSignal>,
     pub amount_to_free: Option<ByteSize>,
     pub check_interval_ms: Option<u64>,
     /// After a PSI warning, the next one waits until pressure falls below this.
@@ -153,6 +158,8 @@ pub struct PsiLimits {
     /// Kill threshold and how much to free when it is crossed.
     pub kill: Option<(f32, u64)>,
     pub check_interval_ms: u64,
+    pub warn_signal: PsiSignal,
+    pub kill_signal: PsiSignal,
     /// Set whenever `warn_percent` is.
     pub warn_reset_percent: Option<f32>,
     /// Set whenever `kill` is.
@@ -298,9 +305,14 @@ pub fn build_for_this_system(config: Config) -> Result<RuntimeContext, ConfigErr
         .ok_or(ConfigError::MemInfoUnavailable)?;
     config.build(total_ram, || {
         let text = fs::read_to_string(PSI_PATH).map_err(|e| e.to_string())?;
-        procfs::parse_psi_some_total(&text)
+        for line in ["some ", "full "] {
+            if !text.lines().any(|l| l.starts_with(line)) {
+                return Err(format!("no '{}' line", line.trim_end()));
+            }
+        }
+        procfs::parse_psi_totals(&text)
             .map(|_| ())
-            .ok_or_else(|| "no 'some ... total=' line".to_string())
+            .ok_or_else(|| "unparsable total= value".to_string())
     })
 }
 
@@ -385,7 +397,10 @@ fn psi_limits(
         .unwrap_or_else(|| (global_interval * 10).min(INTERVAL_RANGE.1));
     check_range("psi.check_interval_ms", check_interval_ms, INTERVAL_RANGE)?;
 
-    let warn_reset_percent = match (warn_percent, check_percent("psi", "warn_reset_percent", cfg.warn_reset_percent)?) {
+    let warn_reset_percent = match (
+        warn_percent,
+        check_percent("psi", "warn_reset_percent", cfg.warn_reset_percent)?,
+    ) {
         (None, None) => None,
         (None, Some(_)) => {
             return Err(psi_err(
@@ -401,7 +416,15 @@ fn psi_limits(
         (Some(_), Some(reset)) => Some(reset),
     };
 
-    let kill_reset_percent = match (kill_percent, check_percent("psi", "kill_reset_percent", cfg.kill_reset_percent)?) {
+    let warn_signal = cfg.warn_signal.unwrap_or_default();
+    let kill_signal = cfg.kill_signal.unwrap_or_default();
+    // Warn and kill levels are only comparable when they measure the same signal.
+    let comparable_warn = warn_percent.filter(|_| warn_signal == kill_signal);
+
+    let kill_reset_percent = match (
+        kill_percent,
+        check_percent("psi", "kill_reset_percent", cfg.kill_reset_percent)?,
+    ) {
         (None, None) => None,
         (None, Some(_)) => {
             return Err(psi_err(
@@ -409,14 +432,14 @@ fn psi_limits(
             ));
         }
         (Some(kill), reset) => {
-            let reset = reset.unwrap_or_else(|| match warn_percent {
+            let reset = reset.unwrap_or_else(|| match comparable_warn {
                 Some(warn) => (warn + kill) / 2.0,
                 None => kill * 0.5,
             });
-            if reset >= kill || warn_percent.is_some_and(|warn| reset <= warn) {
+            if reset >= kill || comparable_warn.is_some_and(|warn| reset <= warn) {
                 return Err(psi_err(format!(
                     "kill_reset_percent ({reset}) must be above warn_max_percent{} and below kill_max_percent ({kill})",
-                    warn_percent.map_or(String::new(), |w| format!(" ({w})"))
+                    comparable_warn.map_or(String::new(), |w| format!(" ({w})"))
                 )));
             }
             Some(reset)
@@ -430,6 +453,8 @@ fn psi_limits(
         warn_percent,
         kill,
         check_interval_ms,
+        warn_signal,
+        kill_signal,
         warn_reset_percent,
         kill_reset_percent,
         kill_cooldown_ms,
@@ -512,18 +537,25 @@ mod tests {
 
     #[test]
     fn psi_reset_levels_default_and_are_validated() {
-        let base = "[psi]\nwarn_max_percent = 40.0\nkill_max_percent = 80.0\namount_to_free = \"500MB\"\n";
+        let base =
+            "[psi]\nwarn_max_percent = 40.0\nkill_max_percent = 80.0\namount_to_free = \"500MB\"\n";
         let psi = build(base).unwrap().psi.unwrap();
         assert_eq!(psi.warn_reset_percent, Some(20.0));
         assert_eq!(psi.kill_reset_percent, Some(60.0));
         assert_eq!(psi.kill_cooldown_ms, 30_000);
 
-        let psi = build(&format!("{base}warn_reset_percent = 35.0\nkill_reset_percent = 41.0\nkill_cooldown_ms = 0\n"))
-            .unwrap()
-            .psi
-            .unwrap();
+        let psi = build(&format!(
+            "{base}warn_reset_percent = 35.0\nkill_reset_percent = 41.0\nkill_cooldown_ms = 0\n"
+        ))
+        .unwrap()
+        .psi
+        .unwrap();
         assert_eq!(
-            (psi.warn_reset_percent, psi.kill_reset_percent, psi.kill_cooldown_ms),
+            (
+                psi.warn_reset_percent,
+                psi.kill_reset_percent,
+                psi.kill_cooldown_ms
+            ),
             (Some(35.0), Some(41.0), 0)
         );
 
@@ -533,7 +565,10 @@ mod tests {
             "kill_reset_percent = 80.0",
         ] {
             assert!(
-                matches!(build(&format!("{base}{bad}\n")), Err(ConfigError::PsiConfig(_))),
+                matches!(
+                    build(&format!("{base}{bad}\n")),
+                    Err(ConfigError::PsiConfig(_))
+                ),
                 "{bad}"
             );
         }
@@ -543,12 +578,39 @@ mod tests {
             Err(ConfigError::PsiConfig(_))
         ));
         assert!(matches!(
-            build("[psi]\nkill_max_percent = 80.0\namount_to_free = \"500MB\"\nwarn_reset_percent = 10.0\n"),
+            build(
+                "[psi]\nkill_max_percent = 80.0\namount_to_free = \"500MB\"\nwarn_reset_percent = 10.0\n"
+            ),
             Err(ConfigError::PsiConfig(_))
         ));
+        // Different signals are not comparable: kill may sit below warn, and the default
+        // kill reset level stops depending on warn.
+        let split = "[psi]\nwarn_max_percent = 40.0\nkill_max_percent = 30.0\nkill_signal = \"full\"\namount_to_free = \"500MB\"\n";
+        let psi = build(split).unwrap().psi.unwrap();
+        assert_eq!(
+            (psi.warn_signal, psi.kill_signal),
+            (PsiSignal::Some, PsiSignal::Full)
+        );
+        assert_eq!(psi.kill_reset_percent, Some(15.0));
+        assert_eq!(psi.warn_reset_percent, Some(20.0));
+        assert!(matches!(
+            build(&format!("{split}kill_reset_percent = 30.0\n")),
+            Err(ConfigError::PsiConfig(_))
+        ));
+        assert!(matches!(
+            build(&format!("{split}kill_reset_percent = 35.0\n")),
+            Err(ConfigError::PsiConfig(_))
+        ));
+        let psi = build(&format!("{split}kill_reset_percent = 20.0\n"))
+            .unwrap()
+            .psi
+            .unwrap();
+        assert_eq!(psi.kill_reset_percent, Some(20.0));
         // Warn at or above kill leaves no room for a default kill reset level.
         assert!(matches!(
-            build("[psi]\nwarn_max_percent = 80.0\nkill_max_percent = 80.0\namount_to_free = \"500MB\"\n"),
+            build(
+                "[psi]\nwarn_max_percent = 80.0\nkill_max_percent = 80.0\namount_to_free = \"500MB\"\n"
+            ),
             Err(ConfigError::PsiConfig(_))
         ));
     }

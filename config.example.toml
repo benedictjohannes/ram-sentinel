@@ -97,8 +97,15 @@ kill_max_percent = 85.0     # "Lockup Imminent" (Red alert)
 amount_to_free = "1GB"      # If psi triggers, kill until this amount is freed
 # check_interval_ms = 5000  # PSI has its own polling interval (defaults to 10x global)
 
+# Which stall counter each level watches (default "some" for both):
+#   "some" = at least one task is stalled on memory (early, sensitive)
+#   "full" = every non-idle task is stalled at once (a real freeze; never above "some")
+# warn_signal = "some"
+# kill_signal = "some"      # If different from warn_signal, the two levels are not compared:
+#                           # e.g. warn at 40% some, kill at 30% full is valid.
+
 # Hysteresis: after a PSI warning/kill, the next one waits until pressure has recovered.
 # warn_reset_percent = 20.0 # Re-arm PSI warnings below this. Must be < warn_max_percent (default: half of it)
-# kill_reset_percent = 62.5 # Re-arm PSI kills below this. Must be > warn_max_percent and < kill_max_percent
-#                           # (default: midpoint of the two)
+# kill_reset_percent = 62.5 # Re-arm PSI kills below this, on kill_signal. Must be < kill_max_percent, and
+#                           # > warn_max_percent when both levels use the same signal (default: their midpoint)
 # kill_cooldown_ms = 30000  # PSI kills re-arm after this long even if pressure never recovers (default 30s)

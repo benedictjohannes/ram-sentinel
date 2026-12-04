@@ -106,7 +106,7 @@ struct Envelope<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{Metric, Unit};
+    use crate::policy::{Metric, PsiSignal, Unit};
 
     fn json(event: &Event) -> serde_json::Value {
         let line = Envelope {
@@ -152,8 +152,10 @@ mod tests {
             observed: 92.0,
             threshold: 85.0,
             unit: Unit::Percent,
+            psi_signal: Some(PsiSignal::Some),
         };
         assert_eq!(e.to_string(), "Memory pressure 92.00% > limit 85.00%");
         assert_eq!(json(&e)["metric"], "psi");
+        assert_eq!(json(&e)["psi_signal"], "some");
     }
 }

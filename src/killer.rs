@@ -349,6 +349,7 @@ fn emit_triggered(seq: u64, breach: &Breach, target_free_bytes: u64) {
         observed: breach.observed,
         threshold: breach.threshold,
         unit: breach.unit,
+        psi_signal: breach.signal,
         target_free_bytes,
     });
 }
@@ -435,6 +436,7 @@ mod tests {
             observed: 0.5,
             threshold: 1.0,
             unit: Unit::Percent,
+            signal: None,
         }
     }
 

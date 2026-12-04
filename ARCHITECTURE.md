@@ -12,7 +12,7 @@
 
 ## 🛠️ Technical Specification
 
-**Language:** Rust (2024 Edition). Linux ≥ 5.3 (pidfd).
+**Language:** Rust (2024 Edition). Linux ≥ 5.3 (pidfd). PSI (4.20+) exposes both the `some` and `full` memory lines, so 5.3 is the only floor; a kernel without PSI is rejected at startup (exit 8) when `[psi]` is configured.
 
 **Key Crates:**
 - `libc`: `pidfd_open`, `pidfd_send_signal`, `poll`, `mlockall`.
@@ -52,7 +52,7 @@ The system uses a **Strict Priority** model for configuration.
       5 value out of range, 6 `/proc/meminfo` unreadable, 7 PSI section invalid, 8 PSI unavailable,
       9 invalid pattern, 11 percent outside 0-100.
     * Ranges: `check_interval_ms` and `psi.check_interval_ms` 100ms-300s, `warn_reset_ms` 1s-24h, `sigterm_wait_ms` 0-60s, `psi.kill_cooldown_ms` 0-1h.
-    * PSI hysteresis: `warn_reset_percent` < `warn_max_percent` < `kill_reset_percent` < `kill_max_percent`; the defaults are half of warn, and the midpoint of warn and kill.
+    * PSI hysteresis: `warn_reset_percent` < `warn_max_percent`, and `kill_reset_percent` < `kill_max_percent`; the defaults are half of warn, and the midpoint of warn and kill. `kill_reset_percent` must also be above `warn_max_percent` when `warn_signal` equals `kill_signal`. With different signals the levels aren't comparable (`full` ≤ `some`), so that check is dropped and the default is half of kill.
     * All patterns are compiled at startup.
 
 ### 2. Targeting Logic (`kill_targets` & `ignore_targets`)
@@ -78,10 +78,12 @@ Each tick reads a snapshot, then evaluates in strict order of urgency:
 
 1.  **Kill Triggers** (first match wins, RAM → Swap → ZRAM → PSI):
     * **RAM:** available < limit. **Swap / ZRAM:** free < limit.
-    * **PSI:** `some` stall % over the PSI window > `kill_max_percent`.
+    * **PSI:** stall % of `kill_signal` over the PSI window > `kill_max_percent`.
 2.  **Warning Triggers** (same order), sent at most once per `warn_reset_ms`.
 
-**PSI:** pressure = growth of `some total` (µs) / wall time (µs), timestamped right after the read. Only a freshly closed window is evaluated. Readings up to 110% are clamped to 100% (timing jitter in a full stall); above that the sample is discarded (`psi_sample_rejected`). The PSI window restarts after every kill sequence so pre-kill stalls can't trigger another one.
+**PSI signals:** `warn_signal` and `kill_signal` each pick `some` (default; at least one task stalled, early and sensitive) or `full` (all non-idle tasks stalled, a real freeze). Both counters are read from the same window; each level, and each hysteresis latch, uses its own signal.
+
+**PSI:** pressure = growth of the signal's `total=` (µs) / wall time (µs), timestamped right after the read. Only a freshly closed window is evaluated. Readings up to 110% are clamped to 100% (timing jitter in a full stall); above that the sample is discarded (`psi_sample_rejected`). The PSI window restarts after every kill sequence so pre-kill stalls can't trigger another one.
 
 **PSI hysteresis:** a PSI warning latches PSI warnings until pressure falls below `warn_reset_percent`. A PSI kill latches PSI kills (and warnings) until pressure falls below `kill_reset_percent` **or** `kill_cooldown_ms` has passed, so sustained pressure that a kill didn't relieve is acted on again instead of ignored. The latches only cover PSI; RAM/swap/zram kills are never held back. Each release logs `psi_rearmed`.
 
@@ -116,12 +118,12 @@ The crux: ram-sentinel must not need memory, or wait on memory, at the moment me
 |---|---|---|
 | `log` | any | `text` |
 | `startup` | INFO | `version`, `pid`, `metrics_enabled[]`, `check_interval_ms`, `psi_interval_ms`, `locked_memory`, `rss_bytes` |
-| `sample` | DEBUG | `ram_free_bytes/percent`, `swap_free_bytes/percent`, `zram_free_bytes/percent`, `psi_some_percent`, `psi_window_ms` |
+| `sample` | DEBUG | `ram_free_bytes/percent`, `swap_free_bytes/percent`, `zram_free_bytes/percent`, `psi_some_percent`, `psi_full_percent`, `psi_window_ms` |
 | `psi_sample_rejected` | WARN | `computed_percent`, `window_ms`, `reason` |
-| `warn` | WARN | `metric` (`ram`\|`swap`\|`zram`\|`psi`), `observed`, `threshold`, `unit` (`bytes`\|`percent`) |
+| `warn` | WARN | `metric` (`ram`\|`swap`\|`zram`\|`psi`), `observed`, `threshold`, `unit` (`bytes`\|`percent`), `psi_signal` (`some`\|`full`, null for non-PSI) |
 | `warn_suppressed` | DEBUG | `metric`, `next_allowed_in_ms` |
 | `psi_rearmed` | INFO | `latch` (`warn`\|`kill`), `reason` (`below_reset`\|`cooldown_elapsed`) |
-| `kill_triggered` | ERROR | `seq`, `metric`, `observed`, `threshold`, `unit`, `target_free_bytes` |
+| `kill_triggered` | ERROR | `seq`, `metric`, `observed`, `threshold`, `unit`, `psi_signal`, `target_free_bytes` |
 | `kill_candidate` | INFO | `seq`, `pid`, `name`, `match_index` (null outside targets), `score`, `rss_bytes`, `expected_free_bytes` |
 | `kill_signal` | DEBUG | `seq`, `pid`, `signal` |
 | `kill_result` | INFO | `seq`, `pid`, `name`, `outcome` (`exited_after_term`\|`killed`\|`already_gone`), `elapsed_ms` |

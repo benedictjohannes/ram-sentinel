@@ -206,6 +206,7 @@ fn run_loop(ctx: RuntimeContext, no_kill: bool, locked_memory: bool) {
                         observed: b.observed,
                         threshold: b.threshold,
                         unit: b.unit,
+                        psi_signal: b.signal,
                     });
                 }
             }

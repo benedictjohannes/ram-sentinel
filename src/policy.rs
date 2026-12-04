@@ -1,7 +1,8 @@
 //! Pure decision logic: given a snapshot of the system, warn, kill, or do nothing.
 
 use crate::config::{KillUntil, MemoryLimits, RuntimeContext, Threshold};
-use serde::Serialize;
+use crate::procfs::PsiTotals;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -19,6 +20,33 @@ pub enum Unit {
     Percent,
 }
 
+/// Which kernel stall counter a PSI threshold watches.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PsiSignal {
+    /// At least one task is stalled on memory: early, sensitive.
+    #[default]
+    Some,
+    /// Every non-idle task is stalled at once: a real freeze. Never above `Some`.
+    Full,
+}
+
+/// Stall percentages of both signals over the same window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PsiPressure {
+    pub some: f64,
+    pub full: f64,
+}
+
+impl PsiPressure {
+    pub fn get(&self, signal: PsiSignal) -> f64 {
+        match signal {
+            PsiSignal::Some => self.some,
+            PsiSignal::Full => self.full,
+        }
+    }
+}
+
 /// A threshold that was crossed. For RAM/swap/zram `observed` is what's free;
 /// for PSI it's the stall percentage.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,6 +55,8 @@ pub struct Breach {
     pub observed: f64,
     pub threshold: f64,
     pub unit: Unit,
+    /// Set for PSI breaches.
+    pub signal: Option<PsiSignal>,
 }
 
 /// Free and total bytes of a memory pool.
@@ -45,13 +75,13 @@ impl Usage {
     }
 }
 
-/// One tick's readings. `psi_percent` is only present when a fresh PSI window closed this tick.
+/// One tick's readings. `psi` is only present when a fresh PSI window closed this tick.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Snapshot {
     pub ram: Option<Usage>,
     pub swap: Option<Usage>,
     pub zram: Option<Usage>,
-    pub psi_percent: Option<f64>,
+    pub psi: Option<PsiPressure>,
     /// A PSI warning was already sent and pressure hasn't fallen below `warn_reset_percent`.
     pub psi_warn_latched: bool,
     /// A PSI kill already ran and pressure hasn't fallen below `kill_reset_percent` (or cooled down).
@@ -90,13 +120,14 @@ pub fn evaluate(ctx: &RuntimeContext, snap: &Snapshot) -> Verdict {
             };
         }
     }
-    if let (Some(psi), Some(pressure)) = (ctx.psi, snap.psi_percent)
+    if let (Some(psi), Some(reading)) = (ctx.psi, snap.psi)
         && !snap.psi_kill_latched
         && let Some((max, amount)) = psi.kill
+        && let pressure = reading.get(psi.kill_signal)
         && pressure > max as f64
     {
         return Verdict::Kill {
-            breach: psi_breach(pressure, max),
+            breach: psi_breach(pressure, max, psi.kill_signal),
             target_free_bytes: amount,
         };
     }
@@ -112,12 +143,13 @@ pub fn evaluate(ctx: &RuntimeContext, snap: &Snapshot) -> Verdict {
             return Verdict::Warn(breach);
         }
     }
-    if let (Some(psi), Some(pressure)) = (ctx.psi, snap.psi_percent)
+    if let (Some(psi), Some(reading)) = (ctx.psi, snap.psi)
         && !snap.psi_warn_latched
         && let Some(max) = psi.warn_percent
+        && let pressure = reading.get(psi.warn_signal)
         && pressure > max as f64
     {
-        return Verdict::Warn(psi_breach(pressure, max));
+        return Verdict::Warn(psi_breach(pressure, max, psi.warn_signal));
     }
 
     Verdict::Normal
@@ -133,15 +165,17 @@ fn crossed(metric: Metric, threshold: Threshold, usage: Usage) -> Option<Breach>
         observed,
         threshold: limit,
         unit,
+        signal: None,
     })
 }
 
-fn psi_breach(pressure: f64, max: f32) -> Breach {
+fn psi_breach(pressure: f64, max: f32, signal: PsiSignal) -> Breach {
     Breach {
         metric: Metric::Psi,
         observed: pressure,
         threshold: max as f64,
         unit: Unit::Percent,
+        signal: Some(signal),
     }
 }
 
@@ -176,6 +210,22 @@ pub fn psi_pressure(prev_total_us: u64, cur_total_us: u64, elapsed_us: u64) -> O
         PsiSample::Rejected(pct)
     } else {
         PsiSample::Valid(pct.min(100.0))
+    })
+}
+
+/// Both signals over one window, or `None` for an empty window. A glitch in either rejects the
+/// whole sample (`full` can't exceed `some`), reported as its larger percentage.
+pub fn psi_window(
+    prev: PsiTotals,
+    cur: PsiTotals,
+    elapsed_us: u64,
+) -> Option<Result<PsiPressure, f64>> {
+    let some = psi_pressure(prev.some, cur.some, elapsed_us)?;
+    let full = psi_pressure(prev.full, cur.full, elapsed_us)?;
+    Some(match (some, full) {
+        (PsiSample::Valid(some), PsiSample::Valid(full)) => Ok(PsiPressure { some, full }),
+        (PsiSample::Rejected(a), PsiSample::Rejected(b)) => Err(a.max(b)),
+        (PsiSample::Rejected(p), _) | (_, PsiSample::Rejected(p)) => Err(p),
     })
 }
 
@@ -258,7 +308,10 @@ mod tests {
                 free: GB * 3 / 2,
                 total: 32 * GB,
             }),
-            psi_percent: Some(90.0),
+            psi: Some(PsiPressure {
+                some: 90.0,
+                full: 90.0,
+            }),
             ..Default::default()
         };
         let Verdict::Kill {
@@ -275,20 +328,74 @@ mod tests {
     #[test]
     fn latched_psi_is_not_re_judged() {
         let psi = |kill, warn| Snapshot {
-            psi_percent: Some(90.0),
+            psi: Some(PsiPressure {
+                some: 90.0,
+                full: 90.0,
+            }),
             psi_kill_latched: kill,
             psi_warn_latched: warn,
             ..Default::default()
         };
         let c = ctx(MINE);
-        assert!(matches!(evaluate(&c, &psi(false, false)), Verdict::Kill { .. }));
+        assert!(matches!(
+            evaluate(&c, &psi(false, false)),
+            Verdict::Kill { .. }
+        ));
         // A latched kill falls back to the warning, which can itself be latched.
-        assert!(matches!(evaluate(&c, &psi(true, false)), Verdict::Warn(b) if b.metric == Metric::Psi));
+        assert!(
+            matches!(evaluate(&c, &psi(true, false)), Verdict::Warn(b) if b.metric == Metric::Psi)
+        );
         assert_eq!(evaluate(&c, &psi(true, true)), Verdict::Normal);
         // The latches only cover PSI: memory pools still kill.
         let mut snap = psi(true, true);
-        snap.ram = Some(Usage { free: GB / 4, total: 32 * GB });
-        assert!(matches!(evaluate(&c, &snap), Verdict::Kill { breach, .. } if breach.metric == Metric::Ram));
+        snap.ram = Some(Usage {
+            free: GB / 4,
+            total: 32 * GB,
+        });
+        assert!(
+            matches!(evaluate(&c, &snap), Verdict::Kill { breach, .. } if breach.metric == Metric::Ram)
+        );
+    }
+
+    #[test]
+    fn each_level_reads_its_own_signal() {
+        let c = ctx(
+            "[psi]\nwarn_max_percent = 40.0\nkill_max_percent = 30.0\nkill_signal = \"full\"\namount_to_free = \"500MB\"\n",
+        );
+        let at = |some, full| Snapshot {
+            psi: Some(PsiPressure { some, full }),
+            ..Default::default()
+        };
+        // High `some` only warns; kill waits for `full`, even though its limit is lower.
+        let Verdict::Warn(b) = evaluate(&c, &at(90.0, 20.0)) else {
+            panic!()
+        };
+        assert_eq!((b.observed, b.signal), (90.0, Some(PsiSignal::Some)));
+        let Verdict::Kill { breach, .. } = evaluate(&c, &at(90.0, 35.0)) else {
+            panic!()
+        };
+        assert_eq!(
+            (breach.observed, breach.signal),
+            (35.0, Some(PsiSignal::Full))
+        );
+        assert_eq!(evaluate(&c, &at(30.0, 5.0)), Verdict::Normal);
+    }
+
+    #[test]
+    fn psi_window_rejects_a_glitch_in_either_signal() {
+        let t = |some, full| PsiTotals { some, full };
+        assert_eq!(
+            psi_window(t(0, 0), t(2_500_000, 1_000_000), 10_000_000),
+            Some(Ok(PsiPressure {
+                some: 25.0,
+                full: 10.0
+            }))
+        );
+        assert_eq!(
+            psi_window(t(0, 0), t(1_000_000, 30_000_000), 10_000_000),
+            Some(Err(300.0))
+        );
+        assert_eq!(psi_window(t(0, 0), t(1, 1), 0), None);
     }
 
     #[test]
@@ -329,7 +436,7 @@ mod tests {
                 free: 8 * GB,
                 total: 32 * GB,
             }),
-            psi_percent: None,
+            psi: None,
             ..Default::default()
         };
         assert_eq!(evaluate(&ctx(MINE), &snap), Verdict::Normal);

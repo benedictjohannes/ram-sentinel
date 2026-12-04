@@ -1,6 +1,6 @@
 //! Structured events: the JSON log contract, compact text, and notification text all come from here.
 
-use crate::policy::{Metric, Unit};
+use crate::policy::{Metric, PsiSignal, Unit};
 use byte_unit::{Byte, UnitType};
 use clap::ValueEnum;
 use serde::Serialize;
@@ -110,6 +110,7 @@ pub enum Event<'a> {
         zram_free_bytes: Option<u64>,
         zram_free_percent: Option<f64>,
         psi_some_percent: Option<f64>,
+        psi_full_percent: Option<f64>,
         psi_window_ms: Option<u64>,
     },
     PsiSampleRejected {
@@ -122,6 +123,7 @@ pub enum Event<'a> {
         observed: f64,
         threshold: f64,
         unit: Unit,
+        psi_signal: Option<PsiSignal>,
     },
     WarnSuppressed {
         metric: Metric,
@@ -137,6 +139,7 @@ pub enum Event<'a> {
         observed: f64,
         threshold: f64,
         unit: Unit,
+        psi_signal: Option<PsiSignal>,
         target_free_bytes: u64,
     },
     KillCandidate {
@@ -275,10 +278,22 @@ fn write_breach(
     observed: f64,
     threshold: f64,
     unit: Unit,
+    psi_signal: Option<PsiSignal>,
 ) -> fmt::Result {
     let name = metric_name(metric);
     match (metric, unit) {
-        (Metric::Psi, _) => write!(f, "{name} {} > limit {}", Pct(observed), Pct(threshold)),
+        (Metric::Psi, _) => {
+            let signal = match psi_signal {
+                Some(PsiSignal::Full) => " (full)",
+                _ => "",
+            };
+            write!(
+                f,
+                "{name}{signal} {} > limit {}",
+                Pct(observed),
+                Pct(threshold)
+            )
+        }
         (_, Unit::Bytes) => write!(
             f,
             "{name} free {} < limit {}",
@@ -318,14 +333,16 @@ impl fmt::Display for Event<'_> {
                 swap_free_bytes,
                 zram_free_bytes,
                 psi_some_percent,
+                psi_full_percent,
                 ..
             } => write!(
                 f,
-                "RAM free: {}, Swap free: {}, ZRAM free: {}, PSI: {}",
+                "RAM free: {}, Swap free: {}, ZRAM free: {}, PSI some/full: {}/{}",
                 Opt(ram_free_bytes.map(Bytes)),
                 Opt(swap_free_bytes.map(Bytes)),
                 Opt(zram_free_bytes.map(Bytes)),
-                Opt(psi_some_percent.map(Pct))
+                Opt(psi_some_percent.map(Pct)),
+                Opt(psi_full_percent.map(Pct))
             ),
             Event::PsiSampleRejected {
                 computed_percent,
@@ -341,7 +358,8 @@ impl fmt::Display for Event<'_> {
                 observed,
                 threshold,
                 unit,
-            } => write_breach(f, *metric, *observed, *threshold, *unit),
+                psi_signal,
+            } => write_breach(f, *metric, *observed, *threshold, *unit, *psi_signal),
             Event::WarnSuppressed {
                 metric,
                 next_allowed_in_ms,
@@ -367,10 +385,11 @@ impl fmt::Display for Event<'_> {
                 observed,
                 threshold,
                 unit,
+                psi_signal,
                 target_free_bytes,
             } => {
                 write!(f, "[#{seq}] ")?;
-                write_breach(f, *metric, *observed, *threshold, *unit)?;
+                write_breach(f, *metric, *observed, *threshold, *unit, *psi_signal)?;
                 write!(f, ". Freeing {}", Bytes(*target_free_bytes))
             }
             Event::KillCandidate {

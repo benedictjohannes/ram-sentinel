@@ -4,17 +4,17 @@
 use crate::config::{PsiLimits, RuntimeContext};
 use crate::events::{Event, LogLevel, PsiLatch, RearmReason};
 use crate::logging;
-use crate::policy::{self, Metric, PsiSample, Snapshot, Usage};
-use crate::procfs::{self, ProcReader};
+use crate::policy::{self, Metric, PsiPressure, Snapshot, Usage};
+use crate::procfs::{self, ProcReader, PsiTotals};
 use std::time::Instant;
 
 const PSI_PATH: &str = "/proc/pressure/memory";
 
 pub struct Monitor {
     reader: ProcReader,
-    /// Stall total (µs) and the instant it was read.
-    psi_baseline: Option<(u64, Instant)>,
-    last_psi: Option<(f64, u64)>,
+    /// Stall totals (µs) and the instant they were read.
+    psi_baseline: Option<(PsiTotals, Instant)>,
+    last_psi: Option<(PsiPressure, u64)>,
     last_warn: Option<Instant>,
     psi_warn_latched: bool,
     /// When the PSI kill latch was set; `Some` means latched.
@@ -89,8 +89,8 @@ impl Monitor {
         }
 
         if let Some(psi) = ctx.psi {
-            snap.psi_percent = self.sample_psi(psi.check_interval_ms);
-            self.rearm_psi(&psi, snap.psi_percent);
+            snap.psi = self.sample_psi(psi.check_interval_ms);
+            self.rearm_psi(&psi, snap.psi);
             snap.psi_warn_latched = self.psi_warn_latched;
             snap.psi_kill_latched = self.psi_kill_latched_at.is_some();
         }
@@ -103,7 +103,8 @@ impl Monitor {
                 swap_free_percent: snap.swap.map(|u| u.free_percent()),
                 zram_free_bytes: snap.zram.map(|u| u.free),
                 zram_free_percent: snap.zram.map(|u| u.free_percent()),
-                psi_some_percent: self.last_psi.map(|(p, _)| p),
+                psi_some_percent: self.last_psi.map(|(p, _)| p.some),
+                psi_full_percent: self.last_psi.map(|(p, _)| p.full),
                 psi_window_ms: self.last_psi.map(|(_, w)| w),
             });
         }
@@ -111,7 +112,7 @@ impl Monitor {
     }
 
     /// Returns a pressure reading when a full window has elapsed, `None` otherwise.
-    fn sample_psi(&mut self, interval_ms: u64) -> Option<f64> {
+    fn sample_psi(&mut self, interval_ms: u64) -> Option<PsiPressure> {
         let Some((prev_total, prev_at)) = self.psi_baseline else {
             self.reset_psi_baseline();
             return None;
@@ -123,7 +124,7 @@ impl Monitor {
             .reader
             .read(PSI_PATH)
             .ok()
-            .and_then(procfs::parse_psi_some_total)?;
+            .and_then(procfs::parse_psi_totals)?;
         // Timestamp right after the read: anything between the clock and the read (including
         // our own stalls under pressure) would skew the window.
         let now = Instant::now();
@@ -131,12 +132,12 @@ impl Monitor {
 
         let window = now.duration_since(prev_at);
         let window_ms = window.as_millis() as u64;
-        match policy::psi_pressure(prev_total, total, window.as_micros() as u64)? {
-            PsiSample::Valid(pct) => {
-                self.last_psi = Some((pct, window_ms));
-                Some(pct)
+        match policy::psi_window(prev_total, total, window.as_micros() as u64)? {
+            Ok(pressure) => {
+                self.last_psi = Some((pressure, window_ms));
+                Some(pressure)
             }
-            PsiSample::Rejected(pct) => {
+            Err(pct) => {
                 logging::emit(&Event::PsiSampleRejected {
                     computed_percent: pct,
                     window_ms,
@@ -150,10 +151,10 @@ impl Monitor {
     /// Releases the PSI latches: warnings when pressure drops below `warn_reset_percent`, kills
     /// when it drops below `kill_reset_percent` or `kill_cooldown_ms` passes first (so sustained
     /// pressure that a kill didn't relieve is acted on again rather than ignored forever).
-    fn rearm_psi(&mut self, psi: &PsiLimits, pressure: Option<f64>) {
+    fn rearm_psi(&mut self, psi: &PsiLimits, pressure: Option<PsiPressure>) {
         if self.psi_warn_latched
             && let (Some(p), Some(reset)) = (pressure, psi.warn_reset_percent)
-            && p < reset as f64
+            && p.get(psi.warn_signal) < reset as f64
         {
             self.psi_warn_latched = false;
             logging::emit(&Event::PsiRearmed {
@@ -163,7 +164,7 @@ impl Monitor {
         }
         if let Some(since) = self.psi_kill_latched_at {
             let reason = if let (Some(p), Some(reset)) = (pressure, psi.kill_reset_percent)
-                && p < reset as f64
+                && p.get(psi.kill_signal) < reset as f64
             {
                 Some(RearmReason::BelowReset)
             } else if since.elapsed().as_millis() as u64 >= psi.kill_cooldown_ms {
@@ -197,7 +198,7 @@ impl Monitor {
             .reader
             .read(PSI_PATH)
             .ok()
-            .and_then(procfs::parse_psi_some_total)
+            .and_then(procfs::parse_psi_totals)
             .map(|total| (total, Instant::now()));
     }
 
@@ -229,16 +230,26 @@ fn report_once(reported: &mut bool, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::PsiSignal;
 
     fn limits(cooldown_ms: u64) -> PsiLimits {
         PsiLimits {
             warn_percent: Some(40.0),
             kill: Some((80.0, 1)),
             check_interval_ms: 10_000,
+            warn_signal: PsiSignal::Some,
+            kill_signal: PsiSignal::Some,
             warn_reset_percent: Some(20.0),
             kill_reset_percent: Some(60.0),
             kill_cooldown_ms: cooldown_ms,
         }
+    }
+
+    fn p(pct: f64) -> Option<PsiPressure> {
+        Some(PsiPressure {
+            some: pct,
+            full: pct,
+        })
     }
 
     fn monitor() -> Monitor {
@@ -261,23 +272,51 @@ mod tests {
         m.latch_psi_kill();
 
         // Between the levels: the warn latch needs < 20, the kill latch < 60.
-        m.rearm_psi(&psi, Some(65.0));
+        m.rearm_psi(&psi, p(65.0));
         assert!(m.psi_warn_latched && m.psi_kill_latched_at.is_some());
         m.rearm_psi(&psi, None);
         assert!(m.psi_kill_latched_at.is_some());
-        m.rearm_psi(&psi, Some(59.0));
+        m.rearm_psi(&psi, p(59.0));
         assert!(m.psi_warn_latched && m.psi_kill_latched_at.is_none());
-        m.rearm_psi(&psi, Some(19.0));
+        m.rearm_psi(&psi, p(19.0));
         assert!(!m.psi_warn_latched);
+    }
+
+    #[test]
+    fn each_latch_follows_its_own_signal() {
+        let psi = PsiLimits {
+            kill_signal: PsiSignal::Full,
+            ..limits(60_000)
+        };
+        let mut m = monitor();
+        m.latch_psi_kill();
+        // `some` is calm but `full` (the kill signal) is still high: kill latch holds,
+        // while the warn latch (on `some`) releases.
+        m.rearm_psi(
+            &psi,
+            Some(PsiPressure {
+                some: 10.0,
+                full: 70.0,
+            }),
+        );
+        assert!(m.psi_kill_latched_at.is_some() && !m.psi_warn_latched);
+        m.rearm_psi(
+            &psi,
+            Some(PsiPressure {
+                some: 90.0,
+                full: 50.0,
+            }),
+        );
+        assert!(m.psi_kill_latched_at.is_none());
     }
 
     #[test]
     fn kill_latch_expires_when_pressure_never_recovers() {
         let mut m = monitor();
         m.latch_psi_kill();
-        m.rearm_psi(&limits(60_000), Some(95.0));
+        m.rearm_psi(&limits(60_000), p(95.0));
         assert!(m.psi_kill_latched_at.is_some());
-        m.rearm_psi(&limits(0), Some(95.0));
+        m.rearm_psi(&limits(0), p(95.0));
         assert!(m.psi_kill_latched_at.is_none());
     }
 }

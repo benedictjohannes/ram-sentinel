@@ -83,13 +83,28 @@ pub fn parse_swaps(text: &str) -> Option<SwapTotals> {
     Some(totals)
 }
 
-/// Parses the cumulative `some total=` stall time (microseconds) from `/proc/pressure/memory`.
-pub fn parse_psi_some_total(text: &str) -> Option<u64> {
-    let line = text.lines().find(|l| l.starts_with("some "))?;
-    line.split_whitespace()
-        .find_map(|part| part.strip_prefix("total="))?
-        .parse()
-        .ok()
+/// Cumulative stall times (microseconds) from `/proc/pressure/memory`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PsiTotals {
+    /// At least one task was stalled.
+    pub some: u64,
+    /// All non-idle tasks were stalled at once.
+    pub full: u64,
+}
+
+pub fn parse_psi_totals(text: &str) -> Option<PsiTotals> {
+    let total = |prefix: &str| -> Option<u64> {
+        text.lines()
+            .find(|l| l.starts_with(prefix))?
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix("total="))?
+            .parse()
+            .ok()
+    };
+    Some(PsiTotals {
+        some: total("some ")?,
+        full: total("full ")?,
+    })
 }
 
 /// Parses `starttime` (field 22, clock ticks since boot) from `/proc/<pid>/stat`.
@@ -243,9 +258,16 @@ mod tests {
     }
 
     #[test]
-    fn psi_reads_some_not_full() {
+    fn psi_reads_some_and_full() {
         let text = "some avg10=0.00 avg60=0.00 avg300=0.06 total=1206246140\nfull avg10=0.00 avg60=0.00 avg300=0.03 total=1128843592\n";
-        assert_eq!(parse_psi_some_total(text), Some(1_206_246_140));
+        assert_eq!(
+            parse_psi_totals(text),
+            Some(PsiTotals {
+                some: 1_206_246_140,
+                full: 1_128_843_592
+            })
+        );
+        assert_eq!(parse_psi_totals("some avg10=0.00 total=1\n"), None);
     }
 
     #[test]
