@@ -77,8 +77,8 @@ kill_until = "kill_threshold"
 #   appended to it ("RAM free 2.95 GB < limit 3.00 GB; ZRAM free 0.00% < limit 5.00%").
 
 [ram]
-warn_min_free_percent = 10.0          # Warn = Signal to start saving your work (desktop notification)
-kill_min_free_percent = 5.0           # Kill = Start killing until this is met
+warn_min_free_percent = 15.0          # Warn = Signal to start saving your work (desktop notification)
+kill_min_free_percent = 10.0          # Kill = Start killing (SIGTERM first) until this is met
 # warn_min_free_bytes   = "1500MB"    # Bytes override percent
 # kill_min_free_bytes   = "800MB"     # Bytes override percent
 
@@ -86,16 +86,32 @@ kill_min_free_percent = 5.0           # Kill = Start killing until this is met
 #   "user_mem"  (default) MemAvailable + AnonPages, as earlyoom. Kernel memory (the zram
 #               pool, slab, GPU buffers) isn't counted, so the base shrinks as it grows:
 #               the same percentage fires LATER (fewer bytes) on a busy machine.
-#               earlyoom's -m 10 is kill_min_free_percent = 10.0 here.
-#   "mem_total" MemTotal: fixed, so 5% is always the same number of bytes.
+#               The defaults match earlyoom's: it sends SIGTERM at 10% (and SIGKILL at 5%);
+#               ram-sentinel starts its kill sequence, SIGTERM first, at kill_min_free_percent.
+#   "mem_total" MemTotal: fixed, so 10% is always the same number of bytes.
 # `ram-sentinel --check-config` prints what each level is in bytes right now.
 # percent_base = "user_mem"
+
+# How much of the kernel's reclaimable memory to count as free (0.0 to 1.0, default 0.25).
 #
-# Sizing: with swap full, MemAvailable still counts reclaimable slab (SReclaimable) and
-# the file cache of running programs, which the kernel may not free fast enough. In a
-# drill on a 32 GB machine the kernel OOM killer fired with MemAvailable at ~1.03 GB, of
-# which ~0.93 GB was SReclaimable. Keep the kill level comfortably above
-# SReclaimable + a few hundred MB, as measured under pressure (grep SReclaimable /proc/meminfo).
+# "Available" RAM (MemAvailable) includes kernel caches the kernel says it can shrink when
+# needed: mostly the "slab", where it caches file names and file metadata (KReclaimable in
+# /proc/meminfo, often around 1 GB). When memory runs out quickly with swap already full,
+# the kernel often can't shrink them in time and its own OOM killer fires while
+# "available" still looks fine. In a drill on a 32 GB machine it fired at ~1.03 GB
+# available, ~0.93 GB of which was these caches: a 1000MB kill level never triggered.
+#
+#   1.0  count all of it as free: plain MemAvailable, as earlyoom and older ram-sentinel
+#   0.25 count a quarter (default): in that drill, 1.03 GB available reads as ~0.33 GB
+#   0.0  count none of it: the most cautious, kills earliest
+#
+# Lower values act earlier, but can also kill when it wasn't needed: right after
+# something walks many files (a backup, `find /`, a large build), these caches can be
+# several GB that the kernel CAN drop easily. Raise it if you see kills while the
+# system felt fine. The percent base above always uses plain MemAvailable, so this
+# only changes what counts as free, not what a percentage means.
+# `--check-config` and the debug `sample` log show the raw KReclaimable and what's counted.
+# reclaimable_as_free_ratio = 0.25
 
 [zram]
 # ZRAM is compressed RAM used as swap. Enable if you use zram-generator, zram-tools, or similar.

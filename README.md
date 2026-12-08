@@ -163,9 +163,10 @@ kill_strategy = "highest_oom_score"
 kill_until = "kill_threshold"
 
 [ram]
-warn_min_free_percent = 10.0
-kill_min_free_percent = 5.0
+warn_min_free_percent = 15.0
+kill_min_free_percent = 10.0
 percent_base = "user_mem"
+reclaimable_as_free_ratio = 0.25
 
 # PSI, swap and zram monitoring are disabled by default to be safe
 ```
@@ -199,7 +200,8 @@ ram-sentinel --config my-test-config.toml --check-config
 6.  **Kill Until:** By default a RAM kill frees just enough to climb back above the kill threshold. Set `kill_until = "warn_threshold"` to free enough to clear the warning too.
 7.  **PSI Hysteresis:** After a PSI warning or kill, the next one waits until pressure has recovered (`warn_reset_percent`, `kill_reset_percent`), so recovery pressure after a kill does not cause a kill spiral or a stream of repeat warnings. A PSI kill re-arms after `kill_cooldown_ms` regardless, and RAM kills are never held back by it.
 8.  **Full Swap Is Not an Emergency:** Only RAM (and PSI) kill. A swap or zram kill level makes RAM kills wait until that pool is exhausted too (RAM *and* swap, as in earlyoom), so a full swap with RAM to spare never kills anything. Swap and zram warnings likewise only fire while RAM is low, unless `warn_independently = true`. While RAM is low, the warning you get is the RAM one, with any full swap/zram noted alongside.
-9.  **earlyoom-compatible percentages:** RAM percentages are taken of `MemAvailable + AnonPages` (`percent_base = "user_mem"`, the default), as earlyoom does, so kernel memory such as a full zram pool doesn't count as memory your apps could have. `percent_base = "mem_total"` uses a fixed `MemTotal` instead. Byte limits are unaffected.
+9.  **earlyoom-compatible percentages:** RAM percentages are taken of `MemAvailable + AnonPages` (`percent_base = "user_mem"`, the default), as earlyoom does, so kernel memory such as a full zram pool doesn't count as memory your apps could have. The default kill level, 10%, is where earlyoom sends SIGTERM. `percent_base = "mem_total"` uses a fixed `MemTotal` instead. Byte limits are unaffected.
+10. **Don't Trust Every "Available" Byte:** `MemAvailable` counts kernel caches (mostly slab, `KReclaimable`) as free, but when RAM runs out fast with swap full the kernel often can't shrink them in time, and its own OOM killer fires first. By default only a quarter of them count as free (`reclaimable_as_free_ratio = 0.25`); 1.0 restores plain `MemAvailable`.
 
 > `ram-sentinel` is heavily inspired by the excellent [`earlyoom`](https://github.com/rfjakob/earlyoom) and the modern [`systemd-oomd`](https://www.freedesktop.org/software/systemd/man/systemd-oomd.service.html), implementing many features I wished they had (like surgical dual-layer targeting and fine grained userspace notification). For a deeper dive into the architectural decisions, see [ARCHITECTURE.md](ARCHITECTURE.md).
 

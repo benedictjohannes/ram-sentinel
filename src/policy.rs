@@ -1,6 +1,8 @@
 //! Pure decision logic: given a snapshot of the system, warn, kill, or do nothing.
 
-use crate::config::{KillUntil, MemoryLimits, PercentBase, RuntimeContext, Threshold};
+use crate::config::{
+    KillUntil, MemoryLimits, PercentBase, RamAccounting, RuntimeContext, Threshold,
+};
 use crate::procfs::{MemInfo, PsiTotals};
 use serde::{Deserialize, Serialize};
 
@@ -93,11 +95,14 @@ impl Usage {
     }
 }
 
-/// RAM as the policy sees it: free is `MemAvailable`, total is the configured percent base.
-pub fn ram_usage(m: MemInfo, base: PercentBase) -> Usage {
+/// RAM as the policy sees it. Free is `MemAvailable` minus the share of `KReclaimable` not
+/// counted as free. Total is the percent base, from undiscounted readings, so a percentage
+/// means the same as in earlyoom whatever the ratio.
+pub fn ram_usage(m: MemInfo, acc: RamAccounting) -> Usage {
+    let uncounted = m.kreclaimable as f64 * (1.0 - acc.reclaimable_as_free_ratio as f64);
     Usage {
-        free: m.available,
-        total: match base {
+        free: m.available.saturating_sub(uncounted as u64),
+        total: match acc.percent_base {
             PercentBase::UserMem => m.available.saturating_add(m.anon_pages),
             PercentBase::MemTotal => m.total,
         },
@@ -496,15 +501,23 @@ mod tests {
         }
     }
 
+    fn acc(percent_base: PercentBase, reclaimable_as_free_ratio: f32) -> RamAccounting {
+        RamAccounting {
+            percent_base,
+            reclaimable_as_free_ratio,
+        }
+    }
+
     #[test]
     fn ram_percent_base_follows_config() {
         let m = MemInfo {
             total: 32 * GB,
             available: GB,
             anon_pages: 15 * GB,
+            kreclaimable: 0,
         };
-        assert_eq!(ram_usage(m, PercentBase::MemTotal).total, 32 * GB);
-        assert_eq!(ram_usage(m, PercentBase::UserMem).total, 16 * GB);
+        assert_eq!(ram_usage(m, acc(PercentBase::MemTotal, 1.0)).total, 32 * GB);
+        assert_eq!(ram_usage(m, acc(PercentBase::UserMem, 1.0)).total, 16 * GB);
         // 5% of a 16 GB base is 0.8 GB: 1 GB available is above it; of MemTotal (1.6 GB) it's below.
         let c = |base| {
             ctx(&format!(
@@ -512,7 +525,7 @@ mod tests {
             ))
         };
         let snap = |base| Snapshot {
-            ram: Some(ram_usage(m, base)),
+            ram: Some(ram_usage(m, acc(base, 1.0))),
             ..Default::default()
         };
         assert_eq!(
@@ -523,6 +536,37 @@ mod tests {
             evaluate(&c("mem_total"), &snap(PercentBase::MemTotal)),
             Verdict::Kill { .. }
         ));
+    }
+
+    #[test]
+    fn reclaimable_ratio_discounts_free_but_not_the_base() {
+        // 2026-12-09 03:56, just before the kernel OOM killer: ~1.03 GB available,
+        // ~0.93 GB of it reclaimable slab, ~15.8 GB anon.
+        let m = MemInfo {
+            total: 32 * GB,
+            available: 1_030_000_000,
+            anon_pages: 15_800_000_000,
+            kreclaimable: 930_000_000,
+        };
+        let u = |ratio| ram_usage(m, acc(PercentBase::UserMem, ratio));
+        assert_eq!(u(1.0).free, 1_030_000_000);
+        assert_eq!(u(0.25).free, 1_030_000_000 - 697_500_000);
+        assert_eq!(u(0.0).free, 100_000_000);
+        assert_eq!(u(0.0).total, u(1.0).total);
+        // The old 1000MB kill level: plain MemAvailable misses it, the default ratio catches it.
+        let c = ctx("[ram]\nkill_min_free_bytes = \"1000MB\"\n");
+        let at = |ratio| Snapshot {
+            ram: Some(u(ratio)),
+            ..Default::default()
+        };
+        assert_eq!(evaluate(&c, &at(1.0)), Verdict::Normal);
+        assert!(matches!(evaluate(&c, &at(0.25)), Verdict::Kill { .. }));
+        // More reclaimable than available can't go below zero.
+        let tiny = MemInfo {
+            available: GB / 2,
+            ..m
+        };
+        assert_eq!(ram_usage(tiny, acc(PercentBase::UserMem, 0.0)).free, 0);
     }
 
     const GATED: &str = "[ram]\nwarn_min_free_bytes = \"2000MB\"\nkill_min_free_bytes = \"1000MB\"\n\

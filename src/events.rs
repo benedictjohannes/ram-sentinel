@@ -109,6 +109,9 @@ pub enum Event<'a> {
         /// What `ram_free_percent` is a percentage of, and its current size.
         ram_total_bytes: Option<u64>,
         ram_percent_base: Option<PercentBase>,
+        /// Raw `KReclaimable`; `ram_free_bytes` counts this ratio of it.
+        ram_kreclaimable_bytes: Option<u64>,
+        ram_reclaimable_as_free_ratio: Option<f32>,
         swap_free_bytes: Option<u64>,
         swap_free_percent: Option<f64>,
         zram_free_bytes: Option<u64>,

@@ -48,15 +48,16 @@ impl Monitor {
 
     pub fn sample(&mut self, ctx: &RuntimeContext) -> Snapshot {
         let mut snap = Snapshot::default();
+        let mut meminfo = None;
 
         if ctx.ram.is_some() {
-            match self
+            meminfo = self
                 .reader
                 .read("/proc/meminfo")
                 .ok()
-                .and_then(procfs::parse_meminfo)
-            {
-                Some(m) => snap.ram = Some(policy::ram_usage(m, ctx.ram_percent_base)),
+                .and_then(procfs::parse_meminfo);
+            match meminfo {
+                Some(m) => snap.ram = Some(policy::ram_usage(m, ctx.ram_accounting)),
                 None => report_once(
                     &mut self.meminfo_failed_reported,
                     "Cannot read /proc/meminfo; RAM checks skipped.",
@@ -102,7 +103,11 @@ impl Monitor {
                 ram_free_bytes: snap.ram.map(|u| u.free),
                 ram_free_percent: snap.ram.map(|u| u.free_percent()),
                 ram_total_bytes: snap.ram.map(|u| u.total),
-                ram_percent_base: snap.ram.map(|_| ctx.ram_percent_base),
+                ram_percent_base: snap.ram.map(|_| ctx.ram_accounting.percent_base),
+                ram_kreclaimable_bytes: meminfo.map(|m| m.kreclaimable),
+                ram_reclaimable_as_free_ratio: snap
+                    .ram
+                    .map(|_| ctx.ram_accounting.reclaimable_as_free_ratio),
                 swap_free_bytes: snap.swap.map(|u| u.free),
                 swap_free_percent: snap.swap.map(|u| u.free_percent()),
                 zram_free_bytes: snap.zram.map(|u| u.free),

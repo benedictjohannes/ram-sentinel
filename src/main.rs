@@ -188,8 +188,9 @@ fn print_ram_levels(ctx: &RuntimeContext) {
     else {
         return;
     };
-    let usage = policy::ram_usage(m, ctx.ram_percent_base);
-    let base = match ctx.ram_percent_base {
+    let acc = ctx.ram_accounting;
+    let usage = policy::ram_usage(m, acc);
+    let base = match acc.percent_base {
         PercentBase::UserMem => {
             "user_mem (MemAvailable + AnonPages; shrinks as kernel memory such as the zram pool grows)"
         }
@@ -200,6 +201,12 @@ fn print_ram_levels(ctx: &RuntimeContext) {
         Bytes(m.available),
         Bytes(m.total),
         Bytes(usage.total)
+    );
+    println!(
+        "Counted as free: {} (MemAvailable, with {} of KReclaimable {} counted)",
+        Bytes(usage.free),
+        acc.reclaimable_as_free_ratio,
+        Bytes(m.kreclaimable)
     );
     for (name, level) in [("warn", limits.warn), ("kill", limits.kill)] {
         match level {

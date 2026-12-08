@@ -75,6 +75,8 @@ pub struct MemoryConfig {
     pub warn_independently: Option<bool>,
     /// `[ram]` only: what `*_min_free_percent` is a percentage of (default `user_mem`).
     pub percent_base: Option<PercentBase>,
+    /// `[ram]` only: share of `KReclaimable` counted as free (default 0.25).
+    pub reclaimable_as_free_ratio: Option<f32>,
 }
 
 /// The total a RAM percentage is taken of. Byte thresholds ignore it.
@@ -88,6 +90,19 @@ pub enum PercentBase {
     UserMem,
     /// `MemTotal`: a fixed base, so a percentage always means the same number of bytes.
     MemTotal,
+}
+
+/// `MemAvailable` counts reclaimable kernel caches (`KReclaimable`) as free, but under a fast
+/// ramp with swap full the kernel can't shrink them in time: in the 2026-12-09 drill the OOM
+/// killer fired with MemAvailable at ~1.03 GB, ~0.93 GB of it reclaimable slab.
+pub const DEFAULT_RECLAIMABLE_AS_FREE_RATIO: f32 = 0.25;
+
+/// How RAM readings are turned into free/total.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RamAccounting {
+    pub percent_base: PercentBase,
+    /// Share of `KReclaimable` counted as free: 1.0 is plain `MemAvailable`, 0.0 none of it.
+    pub reclaimable_as_free_ratio: f32,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
@@ -197,7 +212,7 @@ pub struct RuntimeContext {
     pub sigterm_wait_ms: u64,
     pub kill_strategy: KillStrategy,
     pub kill_until: KillUntil,
-    pub ram_percent_base: PercentBase,
+    pub ram_accounting: RamAccounting,
     pub targets: Targets,
 }
 
@@ -235,9 +250,10 @@ impl Config {
         Config {
             psi: None,
             ram: Some(MemoryConfig {
-                warn_min_free_percent: Some(10.0),
-                kill_min_free_percent: Some(5.0),
+                warn_min_free_percent: Some(15.0),
+                kill_min_free_percent: Some(10.0),
                 percent_base: Some(PercentBase::default()),
+                reclaimable_as_free_ratio: Some(DEFAULT_RECLAIMABLE_AS_FREE_RATIO),
                 ..Default::default()
             }),
             swap: None,
@@ -295,17 +311,36 @@ impl Config {
             ));
         }
         for (section, cfg) in [("swap", &self.swap), ("zram", &self.zram)] {
-            if cfg.as_ref().is_some_and(|c| c.percent_base.is_some()) {
+            if let Some(c) = cfg
+                && let Some(key) = [
+                    ("percent_base", c.percent_base.is_some()),
+                    (
+                        "reclaimable_as_free_ratio",
+                        c.reclaimable_as_free_ratio.is_some(),
+                    ),
+                ]
+                .into_iter()
+                .find_map(|(key, set)| set.then_some(key))
+            {
                 return Err(ConfigError::RamGate(format!(
-                    "percent_base only applies to [ram], not [{section}]"
+                    "{key} only applies to [ram], not [{section}]"
                 )));
             }
         }
-        let ram_percent_base = self
-            .ram
-            .as_ref()
-            .and_then(|r| r.percent_base)
-            .unwrap_or_default();
+        let ram_cfg = self.ram.as_ref();
+        let ratio = ram_cfg
+            .and_then(|r| r.reclaimable_as_free_ratio)
+            .unwrap_or(DEFAULT_RECLAIMABLE_AS_FREE_RATIO);
+        if !(0.0..=1.0).contains(&ratio) {
+            return Err(ConfigError::InvalidRatio(
+                "ram.reclaimable_as_free_ratio".into(),
+                ratio,
+            ));
+        }
+        let ram_accounting = RamAccounting {
+            percent_base: ram_cfg.and_then(|r| r.percent_base).unwrap_or_default(),
+            reclaimable_as_free_ratio: ratio,
+        };
         let ram = memory_limits("ram", self.ram)?;
         let swap = memory_limits("swap", self.swap)?;
         let zram = memory_limits("zram", self.zram)?;
@@ -359,7 +394,7 @@ impl Config {
             sigterm_wait_ms: self.sigterm_wait_ms,
             kill_strategy: self.kill_strategy,
             kill_until: self.kill_until,
-            ram_percent_base,
+            ram_accounting,
             targets,
         })
     }
@@ -738,6 +773,16 @@ mod tests {
         assert!(matches!(
             build("[ram]\nkill_min_free_percent = 150.0\n"),
             Err(ConfigError::InvalidPercent(..))
+        ));
+        assert!(matches!(
+            build("[ram]\nkill_min_free_percent = 5.0\nreclaimable_as_free_ratio = 1.5\n"),
+            Err(ConfigError::InvalidRatio(..))
+        ));
+        assert!(matches!(
+            build(&format!(
+                "{ram}[zram]\nreclaimable_as_free_ratio = 0.5\nwarn_min_free_percent = 5.0\nwarn_independently = true\n"
+            )),
+            Err(ConfigError::RamGate(..))
         ));
     }
 

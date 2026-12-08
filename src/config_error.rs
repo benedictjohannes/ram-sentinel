@@ -24,6 +24,7 @@ pub enum ConfigError {
         message: String,
     },
     InvalidPercent(String, f32),
+    InvalidRatio(String, f32),
     MemInfoUnavailable,
     /// Swap/zram levels that depend on a RAM level that isn't set.
     RamGate(String),
@@ -40,7 +41,7 @@ impl ConfigError {
             ConfigError::PsiConfig(_) => 7,
             ConfigError::PsiUnavailable(_) => 8,
             ConfigError::Pattern { .. } => 9,
-            ConfigError::InvalidPercent(..) => 11,
+            ConfigError::InvalidPercent(..) | ConfigError::InvalidRatio(..) => 11,
             ConfigError::RamGate(_) => 12,
         }
     }
@@ -88,6 +89,9 @@ impl fmt::Display for ConfigError {
             }
             ConfigError::InvalidPercent(field, val) => {
                 write!(f, "{field} must be between 0 and 100, got {val}")
+            }
+            ConfigError::InvalidRatio(field, val) => {
+                write!(f, "{field} must be between 0 and 1, got {val}")
             }
             ConfigError::MemInfoUnavailable => {
                 write!(f, "Cannot read total RAM from /proc/meminfo")

@@ -13,33 +13,42 @@ pub struct MemInfo {
     pub available: u64,
     /// Anonymous pages resident in RAM (swapped-out ones excluded).
     pub anon_pages: u64,
+    /// Kernel memory the kernel considers reclaimable (mostly slab caches); `MemAvailable`
+    /// counts nearly all of it as free.
+    pub kreclaimable: u64,
 }
 
-/// Parses `MemTotal`, `MemAvailable` and `AnonPages` (kernel reports KiB despite the "kB" label).
+/// Parses `MemTotal`, `MemAvailable`, `AnonPages` and `KReclaimable` (kernel reports KiB despite
+/// the "kB" label).
 pub fn parse_meminfo(text: &str) -> Option<MemInfo> {
-    let mut total = None;
-    let mut available = None;
-    let mut anon_pages = None;
+    let mut fields = [None; 4];
+    let mut found = 0;
     for line in text.lines() {
         let Some((key, rest)) = line.split_once(':') else {
             continue;
         };
-        let slot = match key {
-            "MemTotal" => &mut total,
-            "MemAvailable" => &mut available,
-            "AnonPages" => &mut anon_pages,
+        let i = match key {
+            "MemTotal" => 0,
+            "MemAvailable" => 1,
+            "AnonPages" => 2,
+            "KReclaimable" => 3,
             _ => continue,
         };
         let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
-        *slot = Some(kib.saturating_mul(1024));
-        if total.is_some() && available.is_some() && anon_pages.is_some() {
-            break;
+        if fields[i].replace(kib.saturating_mul(1024)).is_none() {
+            found += 1;
+            if found == fields.len() {
+                break;
+            }
         }
     }
+    let [total, available, anon_pages, kreclaimable] = fields;
     Some(MemInfo {
         total: total?,
         available: available?,
         anon_pages: anon_pages?,
+        // Added in 4.20; without it, nothing is discounted.
+        kreclaimable: kreclaimable.unwrap_or(0),
     })
 }
 
@@ -220,7 +229,7 @@ fn read_into(path: &str, buf: &mut [u8]) -> io::Result<usize> {
 mod tests {
     use super::*;
 
-    const MEMINFO: &str = "MemTotal:       31940392 kB\nMemFree:         5241268 kB\nMemAvailable:    8496172 kB\nBuffers:              24 kB\nCached:          3082136 kB\nSwapCached:        11044 kB\nActive:          3948476 kB\nInactive:        7195836 kB\nActive(anon):    3800932 kB\nInactive(anon):  4556868 kB\nSwapTotal:      31939580 kB\nSwapFree:          18316 kB\nDirty:              4788 kB\nAnonPages:       8065940 kB\nMapped:           939048 kB\n";
+    const MEMINFO: &str = "MemTotal:       31940392 kB\nMemFree:         5241268 kB\nMemAvailable:    8496172 kB\nBuffers:              24 kB\nCached:          3082136 kB\nSwapCached:        11044 kB\nActive:          3948476 kB\nInactive:        7195836 kB\nActive(anon):    3800932 kB\nInactive(anon):  4556868 kB\nSwapTotal:      31939580 kB\nSwapFree:          18316 kB\nDirty:              4788 kB\nAnonPages:       8065940 kB\nMapped:           939048 kB\nShmem:            290232 kB\nKReclaimable:     932440 kB\nSlab:            1651008 kB\nSReclaimable:     932440 kB\nSUnreclaim:       718568 kB\n";
 
     #[test]
     fn meminfo_converts_kib_to_bytes() {
@@ -230,6 +239,7 @@ mod tests {
                 total: 31_940_392 * 1024,
                 available: 8_496_172 * 1024,
                 anon_pages: 8_065_940 * 1024,
+                kreclaimable: 932_440 * 1024,
             })
         );
     }
@@ -237,13 +247,12 @@ mod tests {
     #[test]
     fn meminfo_missing_a_field_is_rejected() {
         assert_eq!(
-            parse_meminfo("MemTotal: 100 kB\nMemFree: 50 kB\nAnonPages: 10 kB\n"),
-            None
-        );
-        assert_eq!(
             parse_meminfo("MemTotal: 100 kB\nMemAvailable: 50 kB\n"),
             None
         );
+        // Pre-4.20 kernels have no KReclaimable: still readable, nothing to discount.
+        let old = MEMINFO.replace("KReclaimable:     932440 kB\n", "");
+        assert_eq!(parse_meminfo(&old).map(|m| m.kreclaimable), Some(0));
     }
 
     #[test]
