@@ -21,6 +21,9 @@ pub struct Monitor {
     psi_kill_latched_at: Option<Instant>,
     meminfo_failed_reported: bool,
     swaps_failed_reported: bool,
+    /// Swap/zram is configured but has no active device; reported on each change.
+    swap_absent: bool,
+    zram_absent: bool,
 }
 
 impl Monitor {
@@ -34,6 +37,8 @@ impl Monitor {
             psi_kill_latched_at: None,
             meminfo_failed_reported: false,
             swaps_failed_reported: false,
+            swap_absent: false,
+            zram_absent: false,
         };
         if ctx.psi.is_some() {
             monitor.reset_psi_baseline();
@@ -80,6 +85,8 @@ impl Monitor {
                         free: t.zram_free,
                         total: t.zram_total,
                     });
+                    report_presence(&mut self.swap_absent, "swap", snap.swap);
+                    report_presence(&mut self.zram_absent, "zram", snap.zram);
                 }
                 None => report_once(
                     &mut self.swaps_failed_reported,
@@ -227,6 +234,27 @@ fn report_once(reported: &mut bool, text: &str) {
     }
 }
 
+/// Logs when a configured pool's device disappears (and comes back): without one, its kill
+/// level no longer holds RAM kills back and its warnings stop.
+fn report_presence(absent: &mut bool, name: &str, usage: Option<Usage>) {
+    let Some(usage) = usage else { return };
+    let now_absent = usage.total == 0;
+    if now_absent == *absent {
+        return;
+    }
+    *absent = now_absent;
+    if now_absent {
+        logging::log(
+            LogLevel::Warn,
+            &format!(
+                "[{name}] is configured but no {name} device is active; its levels are ignored (no warnings, RAM kills don't wait for it)."
+            ),
+        );
+    } else {
+        logging::log(LogLevel::Info, &format!("A {name} device is active again."));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +290,8 @@ mod tests {
             psi_kill_latched_at: None,
             meminfo_failed_reported: false,
             swaps_failed_reported: false,
+            swap_absent: false,
+            zram_absent: false,
         }
     }
 

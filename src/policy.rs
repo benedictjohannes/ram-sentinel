@@ -98,27 +98,26 @@ pub enum Verdict {
     },
 }
 
-/// Any kill beats any warning; within each, metrics are checked RAM → swap → zram → PSI.
+/// Kills: RAM (gated by swap/zram, see [`swap_gates_met`]) → PSI. Warnings: a RAM kill held back
+/// by the gate → swap → zram → RAM → PSI. Any kill beats any warning.
+///
+/// Swap and zram never kill on their own: a full swap with RAM to spare isn't an emergency, and
+/// a kill can't empty it anyway (survivors' swapped pages stay put). Their kill levels instead
+/// make a RAM kill wait until swap is exhausted too, as earlyoom does.
 pub fn evaluate(ctx: &RuntimeContext, snap: &Snapshot) -> Verdict {
-    let pools = [
-        (Metric::Ram, ctx.ram, snap.ram),
-        (Metric::Swap, ctx.swap, snap.swap),
-        (Metric::Zram, ctx.zram, snap.zram),
-    ];
+    let ram = ctx.ram.zip(snap.ram);
 
-    for (metric, limits, usage) in pools {
-        let (Some(limits), Some(usage)) = (limits, usage) else {
-            continue;
-        };
-        if usage.total == 0 {
-            continue;
-        }
-        if let Some(breach) = limits.kill.and_then(|t| crossed(metric, t, usage)) {
+    let mut held_ram_kill = None;
+    if let Some((limits, usage)) = ram
+        && let Some(breach) = limits.kill.and_then(|t| crossed(Metric::Ram, t, usage))
+    {
+        if swap_gates_met(ctx, snap) {
             return Verdict::Kill {
                 breach,
                 target_free_bytes: memory_target(&limits, usage, ctx.kill_until),
             };
         }
+        held_ram_kill = Some(breach);
     }
     if let (Some(psi), Some(reading)) = (ctx.psi, snap.psi)
         && !snap.psi_kill_latched
@@ -132,16 +131,27 @@ pub fn evaluate(ctx: &RuntimeContext, snap: &Snapshot) -> Verdict {
         };
     }
 
-    for (metric, limits, usage) in pools {
+    if let Some(breach) = held_ram_kill {
+        return Verdict::Warn(breach);
+    }
+    let ram_warn = ram.and_then(|(l, u)| l.warn.and_then(|t| crossed(Metric::Ram, t, u)));
+    // Checked before RAM: "RAM is low and swap is nearly full too" says more than RAM alone.
+    for (metric, limits, usage) in [
+        (Metric::Swap, ctx.swap, snap.swap),
+        (Metric::Zram, ctx.zram, snap.zram),
+    ] {
         let (Some(limits), Some(usage)) = (limits, usage) else {
             continue;
         };
-        if usage.total == 0 {
+        if usage.total == 0 || (!limits.warn_independently && ram_warn.is_none()) {
             continue;
         }
         if let Some(breach) = limits.warn.and_then(|t| crossed(metric, t, usage)) {
             return Verdict::Warn(breach);
         }
+    }
+    if let Some(breach) = ram_warn {
+        return Verdict::Warn(breach);
     }
     if let (Some(psi), Some(reading)) = (ctx.psi, snap.psi)
         && !snap.psi_warn_latched
@@ -153,6 +163,24 @@ pub fn evaluate(ctx: &RuntimeContext, snap: &Snapshot) -> Verdict {
     }
 
     Verdict::Normal
+}
+
+/// Every configured swap/zram kill level must be crossed too. A pool that can't be read or has
+/// no active device counts as crossed: it can't absorb anything, and treating it as "plenty
+/// free" would block RAM kills entirely.
+fn swap_gates_met(ctx: &RuntimeContext, snap: &Snapshot) -> bool {
+    [
+        (Metric::Swap, ctx.swap, snap.swap),
+        (Metric::Zram, ctx.zram, snap.zram),
+    ]
+    .into_iter()
+    .all(|(metric, limits, usage)| {
+        match (limits.and_then(|l| l.kill), usage) {
+            (None, _) | (Some(_), None) => true,
+            (Some(_), Some(u)) if u.total == 0 => true,
+            (Some(t), Some(u)) => crossed(metric, t, u).is_some(),
+        }
+    })
 }
 
 fn crossed(metric: Metric, threshold: Threshold, usage: Usage) -> Option<Breach> {
@@ -398,35 +426,87 @@ mod tests {
         assert_eq!(psi_window(t(0, 0), t(1, 1), 0), None);
     }
 
-    #[test]
-    fn zram_warns_on_percent_free() {
-        let snap = Snapshot {
-            ram: Some(Usage {
-                free: 8 * GB,
-                total: 32 * GB,
-            }),
-            zram: Some(Usage {
-                free: GB,
-                total: 32 * GB,
-            }),
-            ..Default::default()
-        };
-        assert!(
-            matches!(evaluate(&ctx(MINE), &snap), Verdict::Warn(b) if b.metric == Metric::Zram && b.unit == Unit::Percent)
-        );
+    fn usage(free: u64) -> Option<Usage> {
+        Some(Usage {
+            free,
+            total: 32 * GB,
+        })
     }
 
     #[test]
-    fn missing_or_empty_pools_are_skipped() {
+    fn swap_warnings_need_ram_pressure_unless_independent() {
+        // RAM is fine, zram slots are nearly full: not worth a warning by default.
         let snap = Snapshot {
-            ram: Some(Usage {
-                free: 8 * GB,
-                total: 32 * GB,
-            }),
-            zram: Some(Usage { free: 0, total: 0 }),
+            ram: usage(8 * GB),
+            zram: usage(GB),
             ..Default::default()
         };
         assert_eq!(evaluate(&ctx(MINE), &snap), Verdict::Normal);
+        let independent = MINE.replace("[zram]\n", "[zram]\nwarn_independently = true\n");
+        assert!(
+            matches!(evaluate(&ctx(&independent), &snap), Verdict::Warn(b) if b.metric == Metric::Zram && b.unit == Unit::Percent)
+        );
+        // With RAM low too, the zram warning is the one reported.
+        let snap = Snapshot {
+            ram: usage(GB * 3 / 2),
+            ..snap
+        };
+        assert!(
+            matches!(evaluate(&ctx(MINE), &snap), Verdict::Warn(b) if b.metric == Metric::Zram)
+        );
+    }
+
+    const GATED: &str = "[ram]\nwarn_min_free_bytes = \"2000MB\"\nkill_min_free_bytes = \"1000MB\"\n\
+[swap]\nkill_min_free_percent = 10.0\n[zram]\nkill_min_free_percent = 10.0\n";
+
+    #[test]
+    fn ram_kill_waits_for_every_swap_kill_level() {
+        let c = ctx(GATED);
+        let at = |ram_free, swap_free, zram_free| Snapshot {
+            ram: usage(ram_free),
+            swap: usage(swap_free),
+            zram: usage(zram_free),
+            ..Default::default()
+        };
+        // Full swap alone never kills.
+        assert_eq!(evaluate(&c, &at(8 * GB, 0, 0)), Verdict::Normal);
+        // RAM critical but zram still has room: held back, reported as a RAM warning at the kill level.
+        let Verdict::Warn(b) = evaluate(&c, &at(GB / 2, 0, 16 * GB)) else {
+            panic!()
+        };
+        assert_eq!((b.metric, b.threshold), (Metric::Ram, GB as f64));
+        // Everything exhausted: kill, sized against RAM.
+        let Verdict::Kill {
+            breach,
+            target_free_bytes,
+        } = evaluate(&c, &at(GB / 2, 0, 0))
+        else {
+            panic!()
+        };
+        assert_eq!((breach.metric, target_free_bytes), (Metric::Ram, GB / 2));
+    }
+
+    #[test]
+    fn absent_or_unreadable_swap_does_not_block_ram_kills() {
+        let c = ctx(GATED);
+        let no_device = Snapshot {
+            ram: usage(GB / 2),
+            swap: Some(Usage { free: 0, total: 0 }),
+            zram: None,
+            ..Default::default()
+        };
+        assert!(matches!(evaluate(&c, &no_device), Verdict::Kill { .. }));
+    }
+
+    #[test]
+    fn absent_pools_do_not_warn() {
+        let independent = MINE.replace("[zram]\n", "[zram]\nwarn_independently = true\n");
+        let snap = Snapshot {
+            ram: usage(8 * GB),
+            zram: Some(Usage { free: 0, total: 0 }),
+            ..Default::default()
+        };
+        assert_eq!(evaluate(&ctx(&independent), &snap), Verdict::Normal);
     }
 
     #[test]

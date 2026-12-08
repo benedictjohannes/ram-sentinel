@@ -50,10 +50,10 @@ ignore_targets = [
 # 'highest_oom_score' uses the kernel's own "low-value" ranking.
 kill_strategy = "highest_oom_score"
 
-# How much a RAM/swap/zram-triggered kill sequence frees:
+# How much a RAM-triggered kill sequence frees:
 # 'kill_threshold' (default): just enough to climb back above the kill threshold.
 # 'warn_threshold': enough to climb above the warn threshold too, so warnings stop.
-#                   Falls back to the kill threshold for metrics without a warn threshold.
+#                   Falls back to the kill threshold when [ram] has no warn threshold.
 # PSI-triggered kills always free [psi] amount_to_free.
 kill_until = "kill_threshold"
 
@@ -62,6 +62,17 @@ kill_until = "kill_threshold"
 # LOGIC: Explicit 'bytes' (e.g. "1GB") always OVERRIDES 'percent' (e.g. 5.0).
 # Leave one as None/commented to use the other.
 # Monitoring is only enabled when the any metric is enabled/uncommented
+#
+# RAM is the only memory metric that kills. Swap and zram filling up while RAM has room
+# to spare is not an emergency, and killing can't empty them anyway (pages of surviving
+# processes stay swapped out until touched). So, like earlyoom:
+# - A [swap]/[zram] kill level makes RAM kills WAIT until that pool is exhausted too
+#   (RAM AND swap AND zram). It requires a [ram] kill level.
+#   A pool with no active device (or unreadable /proc/swaps) never holds RAM kills back.
+#   Pair this with a [psi] kill level: if RAM runs out before swap fills (badly
+#   compressible data in zram, a large disk swap), PSI is what catches the thrashing.
+# - A [swap]/[zram] warning only fires while RAM is below its warn level, unless
+#   warn_independently = true. Without that flag it requires a [ram] warn level.
 
 [ram]
 warn_min_free_percent = 10.0          # Warn = Signal to start saving your work (desktop notification)
@@ -70,19 +81,21 @@ kill_min_free_percent = 5.0           # Kill = Start killing until this is met
 # kill_min_free_bytes   = "800MB"     # Bytes override percent
 
 [zram]
-# ZRAM is compressed RAM used as swap. 
-# This monitor tracks the logical (virtual) capacity of the ZRAM device.
-# Due to zram's nature, it is monitored separately from  
-# regular disk backed swap.
-# Enable if you use zram-generator, zram-tools, or similar.
-warn_min_free_percent = 5.0     # Warn when zram is filling up
-# kill_min_free_percent = 10.0  # We do not recommend enabling killing with zram. RAM monitoring is more reliable due to non-deterministic compression ratio of zram.
+# ZRAM is compressed RAM used as swap. Enable if you use zram-generator, zram-tools, or similar.
+# These limits track the device's slots, in UNCOMPRESSED size (zramctl DISKSIZE vs DATA),
+# not the RAM zram actually uses (zramctl TOTAL). Once the slots are full nothing more can
+# be swapped out, however well it would compress. Because the device size is whatever
+# your distro picked, a percentage means different things on different machines.
+warn_min_free_percent = 5.0     # Warn when zram slots are nearly full and RAM is low
+# warn_independently = false    # true: warn on zram alone, even with plenty of RAM
+# kill_min_free_percent = 10.0  # Hold RAM kills back until zram is this full too
 # warn_min_free_bytes   = ""
 # kill_min_free_bytes   = ""
 
 [swap]
-# Disk-backed swap. Enable if you have a swapfile.
+# Disk-backed swap. Enable if you have a swapfile. Same rules as [zram].
 # warn_min_free_percent = 15.0
+# warn_independently = false
 # kill_min_free_percent = 5.0
 # warn_min_free_bytes   = ""
 # kill_min_free_bytes   = ""

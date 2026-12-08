@@ -71,6 +71,8 @@ pub struct MemoryConfig {
     pub warn_min_free_percent: Option<f32>,
     pub kill_min_free_bytes: Option<ByteSize>,
     pub kill_min_free_percent: Option<f32>,
+    /// `[swap]`/`[zram]` only: warn even while RAM is above its warn level (default false).
+    pub warn_independently: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
@@ -102,7 +104,7 @@ pub enum KillStrategy {
     HighestOomScore,
 }
 
-/// How much a RAM/swap/zram-triggered kill sequence frees.
+/// How much a RAM-triggered kill sequence frees.
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KillUntil {
@@ -149,7 +151,10 @@ impl Threshold {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MemoryLimits {
     pub warn: Option<Threshold>,
+    /// For swap/zram, not a trigger of its own: a RAM kill also waits for this level.
     pub kill: Option<Threshold>,
+    /// Swap/zram only: warn regardless of RAM. Otherwise a swap/zram warning needs RAM's too.
+    pub warn_independently: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -191,6 +196,15 @@ impl RuntimeContext {
         .into_iter()
         .filter_map(|(name, on)| on.then_some(name))
         .collect()
+    }
+
+    /// Swap/zram kill levels gate RAM kills, and only PSI can catch a RAM crisis they hold back.
+    pub fn ram_kill_gated_without_psi_kill(&self) -> bool {
+        let gated = [self.swap, self.zram]
+            .iter()
+            .flatten()
+            .any(|l| l.kill.is_some());
+        gated && self.psi.is_none_or(|p| p.kill.is_none())
     }
 }
 
@@ -254,9 +268,30 @@ impl Config {
         check_range("warn_reset_ms", self.warn_reset_ms, WARN_RESET_RANGE)?;
         check_range("sigterm_wait_ms", self.sigterm_wait_ms, SIGTERM_WAIT_RANGE)?;
 
+        if self.ram.as_ref().is_some_and(|r| r.warn_independently.is_some()) {
+            return Err(ConfigError::RamGate(
+                "warn_independently only applies to [swap] and [zram]".into(),
+            ));
+        }
         let ram = memory_limits("ram", self.ram)?;
         let swap = memory_limits("swap", self.swap)?;
         let zram = memory_limits("zram", self.zram)?;
+        for (section, limits) in [("swap", swap), ("zram", zram)] {
+            let Some(limits) = limits else { continue };
+            if limits.kill.is_some() && ram.is_none_or(|r| r.kill.is_none()) {
+                return Err(ConfigError::RamGate(format!(
+                    "[{section}] kill level needs a [ram] kill level: it only holds RAM kills back until {section} is exhausted too"
+                )));
+            }
+            if limits.warn.is_some()
+                && !limits.warn_independently
+                && ram.is_none_or(|r| r.warn.is_none())
+            {
+                return Err(ConfigError::RamGate(format!(
+                    "[{section}] warn level needs a [ram] warn level, or warn_independently = true"
+                )));
+            }
+        }
         let psi = psi_limits(self.psi, self.check_interval_ms, total_ram)?;
         if psi.is_some() {
             psi_available().map_err(ConfigError::PsiUnavailable)?;
@@ -357,6 +392,7 @@ fn memory_limits(
     let limits = MemoryLimits {
         warn: pick(cfg.warn_min_free_bytes, warn_pct),
         kill: pick(cfg.kill_min_free_bytes, kill_pct),
+        warn_independently: cfg.warn_independently.unwrap_or(false),
     };
     Ok((limits.warn.is_some() || limits.kill.is_some()).then_some(limits))
 }
@@ -515,6 +551,20 @@ mod tests {
         ));
         let ctx = build("[ram]\nkill_min_free_percent = 5.0\n[swap]\n[psi]\n").unwrap();
         assert_eq!(ctx.metrics_enabled(), ["ram"]);
+    }
+
+    #[test]
+    fn swap_levels_need_the_ram_level_they_gate() {
+        let gate_err = |text: &str| matches!(build(text), Err(ConfigError::RamGate(_)));
+        assert!(gate_err("[ram]\nwarn_min_free_percent = 10.0\n[zram]\nkill_min_free_percent = 5.0\n"));
+        assert!(gate_err("[psi]\nwarn_max_percent = 40.0\n[swap]\nwarn_min_free_percent = 5.0\n"));
+        assert!(gate_err("[ram]\nkill_min_free_percent = 5.0\nwarn_independently = true\n"));
+        // An independent warning stands alone.
+        let ctx = build("[swap]\nwarn_min_free_percent = 5.0\nwarn_independently = true\n").unwrap();
+        assert!(ctx.swap.unwrap().warn_independently);
+        let ctx = build("[ram]\nkill_min_free_percent = 5.0\n[zram]\nkill_min_free_percent = 5.0\n")
+            .unwrap();
+        assert!(ctx.ram_kill_gated_without_psi_kill());
     }
 
     #[test]

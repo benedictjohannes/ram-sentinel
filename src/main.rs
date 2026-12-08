@@ -189,6 +189,12 @@ fn run_loop(ctx: RuntimeContext, no_kill: bool, locked_memory: bool) {
         locked_memory,
         rss_bytes: self_rss_bytes(),
     });
+    if ctx.ram_kill_gated_without_psi_kill() {
+        logging::log(
+            LogLevel::Info,
+            "RAM kills wait for swap/zram to be exhausted too, but [psi] has no kill level: if RAM runs out before swap fills (badly compressible zram, large disk swap), only the kernel OOM killer will act.",
+        );
+    }
 
     while RUNNING.load(Ordering::SeqCst) {
         let snapshot = monitor.sample(&ctx);

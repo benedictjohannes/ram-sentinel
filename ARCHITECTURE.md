@@ -46,11 +46,11 @@ Reading and deciding are kept apart: `procfs`/`monitor`/`killer` do I/O, `policy
 The system uses a **Strict Priority** model for configuration.
 
 * **Logic:** Explicit byte limits (e.g., `kill_min_free_bytes`) always **override** percentage-based limits, resolved once at load into a single `Threshold` per level.
-* **Kill amount:** `kill_until = "kill_threshold"` (default) frees back to the kill level; `"warn_threshold"` frees back to the warn level (falling back to the kill level when no warn is set). PSI kills free `amount_to_free`.
+* **Kill amount:** `kill_until = "kill_threshold"` (default) frees back to the RAM kill level; `"warn_threshold"` frees back to the RAM warn level (falling back to the kill level when no warn is set). PSI kills free `amount_to_free`.
 * **Validation:** Fail fast on invalid configs, with exit codes:
     * 2 file unreadable / not found, 3 TOML syntax, unknown key, wrong type or bad size, 4 no metric enabled,
       5 value out of range, 6 `/proc/meminfo` unreadable, 7 PSI section invalid, 8 PSI unavailable,
-      9 invalid pattern, 11 percent outside 0-100.
+      9 invalid pattern, 11 percent outside 0-100, 12 swap/zram level without the RAM level it gates (or `warn_independently` in `[ram]`).
     * Ranges: `check_interval_ms` and `psi.check_interval_ms` 100ms-300s, `warn_reset_ms` 1s-24h, `sigterm_wait_ms` 0-60s, `psi.kill_cooldown_ms` 0-1h.
     * PSI hysteresis: `warn_reset_percent` < `warn_max_percent`, and `kill_reset_percent` < `kill_max_percent`; the defaults are half of warn, and the midpoint of warn and kill. `kill_reset_percent` must also be above `warn_max_percent` when `warn_signal` equals `kill_signal`. With different signals the levels aren't comparable (`full` ≤ `some`), so that check is dropped and the default is half of kill.
     * All patterns are compiled at startup.
@@ -76,16 +76,19 @@ The system identifies processes using a "Hit List" strategy.
 
 Each tick reads a snapshot, then evaluates in strict order of urgency:
 
-1.  **Kill Triggers** (first match wins, RAM → Swap → ZRAM → PSI):
-    * **RAM:** available < limit. **Swap / ZRAM:** free < limit.
-    * **PSI:** stall % of `kill_signal` over the PSI window > `kill_max_percent`.
-2.  **Warning Triggers** (same order), sent at most once per `warn_reset_ms`.
+1.  **Kill Triggers** (first match wins):
+    * **RAM:** available < limit, **and** free < limit for every configured swap/zram kill level (earlyoom's rule). Swap and zram never kill on their own: a full swap with RAM to spare is not an emergency, and a kill can't empty it (survivors' pages stay swapped out). A pool with no active device (`total == 0`) or unreadable `/proc/swaps` counts as exhausted, so it never holds RAM kills back; the monitor logs when a configured device disappears or returns. A swap/zram kill level requires a RAM kill level.
+    * **PSI:** stall % of `kill_signal` over the PSI window > `kill_max_percent`. Not gated: it is the backstop for RAM running out before swap fills (badly compressible zram, large disk swap). Startup logs a note when swap/zram gates RAM kills but PSI has no kill level.
+2.  **Warning Triggers**, sent at most once per `warn_reset_ms`, in this order:
+    * A RAM kill held back by the swap/zram gate, reported as a RAM `warn` at the kill threshold.
+    * Swap, then zram: free < limit, while RAM is below its warn level, unless `warn_independently = true`. Without the flag a RAM warn level is required. Checked before RAM because "RAM low and swap nearly full" is the more specific message.
+    * RAM, then PSI.
 
 **PSI signals:** `warn_signal` and `kill_signal` each pick `some` (default; at least one task stalled, early and sensitive) or `full` (all non-idle tasks stalled, a real freeze). Both counters are read from the same window; each level, and each hysteresis latch, uses its own signal.
 
 **PSI:** pressure = growth of the signal's `total=` (µs) / wall time (µs), timestamped right after the read. Only a freshly closed window is evaluated. Readings up to 110% are clamped to 100% (timing jitter in a full stall); above that the sample is discarded (`psi_sample_rejected`). The PSI window restarts after every kill sequence so pre-kill stalls can't trigger another one.
 
-**PSI hysteresis:** a PSI warning latches PSI warnings until pressure falls below `warn_reset_percent`. A PSI kill latches PSI kills (and warnings) until pressure falls below `kill_reset_percent` **or** `kill_cooldown_ms` has passed, so sustained pressure that a kill didn't relieve is acted on again instead of ignored. The latches only cover PSI; RAM/swap/zram kills are never held back. Each release logs `psi_rearmed`.
+**PSI hysteresis:** a PSI warning latches PSI warnings until pressure falls below `warn_reset_percent`. A PSI kill latches PSI kills (and warnings) until pressure falls below `kill_reset_percent` **or** `kill_cooldown_ms` has passed, so sustained pressure that a kill didn't relieve is acted on again instead of ignored. The latches only cover PSI; RAM kills are never held back by them. Each release logs `psi_rearmed`.
 
 **After a kill:** wait at least 1s before the next check: `MemAvailable` lags process exit because per-CPU memory counters are folded about once a second.
 
