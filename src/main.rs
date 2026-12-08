@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
-use crate::config::{Config, ConfigSource, RuntimeContext};
-use crate::events::{Event, LogLevel, LogMode};
+use crate::config::{Config, ConfigSource, PercentBase, RuntimeContext, Threshold};
+use crate::events::{Bytes, Event, LogLevel, LogMode};
 use crate::killer::Killer;
 use crate::monitor::Monitor;
 use crate::policy::{Metric, Verdict};
@@ -103,11 +103,15 @@ fn main() {
 
     if args.check_config {
         let text = toml::to_string(&config).expect("validated config serializes");
-        if let Err(e) = config::build_for_this_system(config) {
+        let ctx = config::build_for_this_system(config).unwrap_or_else(|e| {
             eprintln!("Configuration Error: {e}");
             exit(e.exit_code());
-        }
+        });
         println!("Configuration is valid:\n\n{text}");
+        print_ram_levels(&ctx);
+        for hint in oom_daemon_hints() {
+            println!("\nNote: {hint}");
+        }
         exit(0);
     }
 
@@ -175,6 +179,61 @@ fn self_rss_bytes() -> u64 {
         .map_or(0, |m| m.resident * page)
 }
 
+/// What the RAM levels mean on this system right now: a percentage moves with the base.
+fn print_ram_levels(ctx: &RuntimeContext) {
+    let Some(limits) = ctx.ram else { return };
+    let Some(m) = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| procfs::parse_meminfo(&t))
+    else {
+        return;
+    };
+    let usage = policy::ram_usage(m, ctx.ram_percent_base);
+    let base = match ctx.ram_percent_base {
+        PercentBase::UserMem => {
+            "user_mem (MemAvailable + AnonPages; shrinks as kernel memory such as the zram pool grows)"
+        }
+        PercentBase::MemTotal => "mem_total (MemTotal)",
+    };
+    println!(
+        "RAM now: MemAvailable {}, MemTotal {}. Percent base: {base} = {}",
+        Bytes(m.available),
+        Bytes(m.total),
+        Bytes(usage.total)
+    );
+    for (name, level) in [("warn", limits.warn), ("kill", limits.kill)] {
+        match level {
+            Some(t @ Threshold::Percent(p)) => println!(
+                "  {name}: {p}% of the base = {} now",
+                Bytes(t.to_bytes(usage.total))
+            ),
+            Some(Threshold::Bytes(b)) => println!("  {name}: {} (fixed)", Bytes(b)),
+            None => {}
+        }
+    }
+}
+
+/// Another OOM daemon racing ram-sentinel decides who dies first, so say so.
+fn oom_daemon_hints() -> Vec<String> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
+        .filter_map(|e| {
+            let comm = fs::read_to_string(e.path().join("comm")).ok()?;
+            let name = ["earlyoom", "systemd-oomd"]
+                .into_iter()
+                .find(|d| comm.trim_end() == *d)?;
+            Some(format!(
+                "{name} is running (PID {}). It acts on its own thresholds, so whichever daemon crosses its level first picks the victim; stop one of them to keep ram-sentinel's kill_targets in charge.",
+                e.file_name().to_string_lossy()
+            ))
+        })
+        .collect()
+}
+
 fn run_loop(ctx: RuntimeContext, no_kill: bool, locked_memory: bool) {
     let mut monitor = Monitor::new(&ctx);
     let mut killer = Killer::new();
@@ -195,6 +254,9 @@ fn run_loop(ctx: RuntimeContext, no_kill: bool, locked_memory: bool) {
             "RAM kills wait for swap/zram to be exhausted too, but [psi] has no kill level: if RAM runs out before swap fills (badly compressible zram, large disk swap), only the kernel OOM killer will act.",
         );
     }
+    for hint in oom_daemon_hints() {
+        logging::log(LogLevel::Info, &hint);
+    }
 
     while RUNNING.load(Ordering::SeqCst) {
         let snapshot = monitor.sample(&ctx);
@@ -202,7 +264,8 @@ fn run_loop(ctx: RuntimeContext, no_kill: bool, locked_memory: bool) {
 
         match policy::evaluate(&ctx, &snapshot) {
             Verdict::Normal => {}
-            Verdict::Warn(b) => {
+            Verdict::Warn(w) => {
+                let b = w.breach;
                 if monitor.try_warn(&ctx, b.metric) {
                     if b.metric == Metric::Psi {
                         monitor.latch_psi_warn();
@@ -213,6 +276,7 @@ fn run_loop(ctx: RuntimeContext, no_kill: bool, locked_memory: bool) {
                         threshold: b.threshold,
                         unit: b.unit,
                         psi_signal: b.signal,
+                        context: &w.context,
                     });
                 }
             }

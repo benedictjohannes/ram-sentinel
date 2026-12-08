@@ -1,9 +1,10 @@
 //! Structured events: the JSON log contract, compact text, and notification text all come from here.
 
-use crate::policy::{Metric, PsiSignal, Unit};
+use crate::config::PercentBase;
+use crate::policy::{Breach, Metric, PsiSignal, Unit};
 use byte_unit::{Byte, UnitType};
 use clap::ValueEnum;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::fmt;
 
 #[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Serialize, ValueEnum)]
@@ -105,6 +106,9 @@ pub enum Event<'a> {
     Sample {
         ram_free_bytes: Option<u64>,
         ram_free_percent: Option<f64>,
+        /// What `ram_free_percent` is a percentage of, and its current size.
+        ram_total_bytes: Option<u64>,
+        ram_percent_base: Option<PercentBase>,
         swap_free_bytes: Option<u64>,
         swap_free_percent: Option<f64>,
         zram_free_bytes: Option<u64>,
@@ -124,6 +128,9 @@ pub enum Event<'a> {
         threshold: f64,
         unit: Unit,
         psi_signal: Option<PsiSignal>,
+        /// Swap/zram warn levels crossed alongside a RAM warning.
+        #[serde(serialize_with = "present_breaches")]
+        context: &'a [Option<Breach>],
     },
     WarnSuppressed {
         metric: Metric,
@@ -176,6 +183,10 @@ pub enum Event<'a> {
         expected_freed_bytes: u64,
         duration_ms: u64,
     },
+}
+
+fn present_breaches<S: Serializer>(b: &&[Option<Breach>], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(b.iter().flatten())
 }
 
 impl Event<'_> {
@@ -231,7 +242,7 @@ impl Event<'_> {
     }
 }
 
-struct Bytes(u64);
+pub struct Bytes(pub u64);
 
 impl fmt::Display for Bytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -359,7 +370,15 @@ impl fmt::Display for Event<'_> {
                 threshold,
                 unit,
                 psi_signal,
-            } => write_breach(f, *metric, *observed, *threshold, *unit, *psi_signal),
+                context,
+            } => {
+                write_breach(f, *metric, *observed, *threshold, *unit, *psi_signal)?;
+                for b in context.iter().flatten() {
+                    f.write_str("; ")?;
+                    write_breach(f, b.metric, b.observed, b.threshold, b.unit, b.signal)?;
+                }
+                Ok(())
+            }
             Event::WarnSuppressed {
                 metric,
                 next_allowed_in_ms,

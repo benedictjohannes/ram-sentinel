@@ -56,12 +56,7 @@ impl Monitor {
                 .ok()
                 .and_then(procfs::parse_meminfo)
             {
-                Some(m) => {
-                    snap.ram = Some(Usage {
-                        free: m.available,
-                        total: m.total,
-                    })
-                }
+                Some(m) => snap.ram = Some(policy::ram_usage(m, ctx.ram_percent_base)),
                 None => report_once(
                     &mut self.meminfo_failed_reported,
                     "Cannot read /proc/meminfo; RAM checks skipped.",
@@ -106,6 +101,8 @@ impl Monitor {
             logging::emit(&Event::Sample {
                 ram_free_bytes: snap.ram.map(|u| u.free),
                 ram_free_percent: snap.ram.map(|u| u.free_percent()),
+                ram_total_bytes: snap.ram.map(|u| u.total),
+                ram_percent_base: snap.ram.map(|_| ctx.ram_percent_base),
                 swap_free_bytes: snap.swap.map(|u| u.free),
                 swap_free_percent: snap.swap.map(|u| u.free_percent()),
                 zram_free_bytes: snap.zram.map(|u| u.free),

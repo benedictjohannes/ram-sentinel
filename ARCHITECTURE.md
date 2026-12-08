@@ -46,11 +46,12 @@ Reading and deciding are kept apart: `procfs`/`monitor`/`killer` do I/O, `policy
 The system uses a **Strict Priority** model for configuration.
 
 * **Logic:** Explicit byte limits (e.g., `kill_min_free_bytes`) always **override** percentage-based limits, resolved once at load into a single `Threshold` per level.
+* **RAM percent base:** `[ram] percent_base` sets what RAM percentages are taken of, re-read every tick. `user_mem` (default) is `MemAvailable + AnonPages`, earlyoom's `UserMemTotal`: kernel memory (the zram pool, slab, GPU buffers, page tables) doesn't count, so the base shrinks as it grows and the same percentage means fewer bytes on a loaded machine. `mem_total` is `MemTotal`, a fixed base. Byte limits ignore it. `--check-config` prints the base and each RAM level in bytes right now, and notes a running earlyoom/systemd-oomd (also logged at startup).
 * **Kill amount:** `kill_until = "kill_threshold"` (default) frees back to the RAM kill level; `"warn_threshold"` frees back to the RAM warn level (falling back to the kill level when no warn is set). PSI kills free `amount_to_free`.
 * **Validation:** Fail fast on invalid configs, with exit codes:
     * 2 file unreadable / not found, 3 TOML syntax, unknown key, wrong type or bad size, 4 no metric enabled,
       5 value out of range, 6 `/proc/meminfo` unreadable, 7 PSI section invalid, 8 PSI unavailable,
-      9 invalid pattern, 11 percent outside 0-100, 12 swap/zram level without the RAM level it gates (or `warn_independently` in `[ram]`).
+      9 invalid pattern, 11 percent outside 0-100, 12 swap/zram level without the RAM level it gates (or `warn_independently` in `[ram]`, or `percent_base` in `[swap]`/`[zram]`).
     * Ranges: `check_interval_ms` and `psi.check_interval_ms` 100ms-300s, `warn_reset_ms` 1s-24h, `sigterm_wait_ms` 0-60s, `psi.kill_cooldown_ms` 0-1h.
     * PSI hysteresis: `warn_reset_percent` < `warn_max_percent`, and `kill_reset_percent` < `kill_max_percent`; the defaults are half of warn, and the midpoint of warn and kill. `kill_reset_percent` must also be above `warn_max_percent` when `warn_signal` equals `kill_signal`. With different signals the levels aren't comparable (`full` ≤ `some`), so that check is dropped and the default is half of kill.
     * All patterns are compiled at startup.
@@ -81,8 +82,11 @@ Each tick reads a snapshot, then evaluates in strict order of urgency:
     * **PSI:** stall % of `kill_signal` over the PSI window > `kill_max_percent`. Not gated: it is the backstop for RAM running out before swap fills (badly compressible zram, large disk swap). Startup logs a note when swap/zram gates RAM kills but PSI has no kill level.
 2.  **Warning Triggers**, sent at most once per `warn_reset_ms`, in this order:
     * A RAM kill held back by the swap/zram gate, reported as a RAM `warn` at the kill threshold.
-    * Swap, then zram: free < limit, while RAM is below its warn level, unless `warn_independently = true`. Without the flag a RAM warn level is required. Checked before RAM because "RAM low and swap nearly full" is the more specific message.
-    * RAM, then PSI.
+    * RAM.
+    * Swap, then zram, with `warn_independently = true`, while RAM is above its warn level.
+    * PSI.
+
+    Swap and zram never warn on their own otherwise: a non-independent warn level requires a RAM warn level, and its breach is attached to the RAM warning as `context` (swap, then zram; independent pools too while RAM is low). The RAM breach leads because it's what the user can act on; a full swap alone says little, since survivors' pages stay swapped out after any pressure event.
 
 **PSI signals:** `warn_signal` and `kill_signal` each pick `some` (default; at least one task stalled, early and sensitive) or `full` (all non-idle tasks stalled, a real freeze). Both counters are read from the same window; each level, and each hysteresis latch, uses its own signal.
 
@@ -121,9 +125,9 @@ The crux: ram-sentinel must not need memory, or wait on memory, at the moment me
 |---|---|---|
 | `log` | any | `text` |
 | `startup` | INFO | `version`, `pid`, `metrics_enabled[]`, `check_interval_ms`, `psi_interval_ms`, `locked_memory`, `rss_bytes` |
-| `sample` | DEBUG | `ram_free_bytes/percent`, `swap_free_bytes/percent`, `zram_free_bytes/percent`, `psi_some_percent`, `psi_full_percent`, `psi_window_ms` |
+| `sample` | DEBUG | `ram_free_bytes/percent`, `ram_total_bytes` (the percent base's current size), `ram_percent_base` (`user_mem`\|`mem_total`), `swap_free_bytes/percent`, `zram_free_bytes/percent`, `psi_some_percent`, `psi_full_percent`, `psi_window_ms` |
 | `psi_sample_rejected` | WARN | `computed_percent`, `window_ms`, `reason` |
-| `warn` | WARN | `metric` (`ram`\|`swap`\|`zram`\|`psi`), `observed`, `threshold`, `unit` (`bytes`\|`percent`), `psi_signal` (`some`\|`full`, null for non-PSI) |
+| `warn` | WARN | `metric` (`ram`\|`swap`\|`zram`\|`psi`), `observed`, `threshold`, `unit` (`bytes`\|`percent`), `psi_signal` (`some`\|`full`, null for non-PSI), `context[]` (swap/zram breaches crossed with a RAM warning: `metric`, `observed`, `threshold`, `unit`; empty otherwise) |
 | `warn_suppressed` | DEBUG | `metric`, `next_allowed_in_ms` |
 | `psi_rearmed` | INFO | `latch` (`warn`\|`kill`), `reason` (`below_reset`\|`cooldown_elapsed`) |
 | `kill_triggered` | ERROR | `seq`, `metric`, `observed`, `threshold`, `unit`, `psi_signal`, `target_free_bytes` |

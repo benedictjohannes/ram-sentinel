@@ -11,12 +11,15 @@ use std::io::{self, Read};
 pub struct MemInfo {
     pub total: u64,
     pub available: u64,
+    /// Anonymous pages resident in RAM (swapped-out ones excluded).
+    pub anon_pages: u64,
 }
 
-/// Parses `MemTotal` and `MemAvailable` (kernel reports KiB despite the "kB" label).
+/// Parses `MemTotal`, `MemAvailable` and `AnonPages` (kernel reports KiB despite the "kB" label).
 pub fn parse_meminfo(text: &str) -> Option<MemInfo> {
     let mut total = None;
     let mut available = None;
+    let mut anon_pages = None;
     for line in text.lines() {
         let Some((key, rest)) = line.split_once(':') else {
             continue;
@@ -24,17 +27,19 @@ pub fn parse_meminfo(text: &str) -> Option<MemInfo> {
         let slot = match key {
             "MemTotal" => &mut total,
             "MemAvailable" => &mut available,
+            "AnonPages" => &mut anon_pages,
             _ => continue,
         };
         let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
         *slot = Some(kib.saturating_mul(1024));
-        if total.is_some() && available.is_some() {
+        if total.is_some() && available.is_some() && anon_pages.is_some() {
             break;
         }
     }
     Some(MemInfo {
         total: total?,
         available: available?,
+        anon_pages: anon_pages?,
     })
 }
 
@@ -215,7 +220,7 @@ fn read_into(path: &str, buf: &mut [u8]) -> io::Result<usize> {
 mod tests {
     use super::*;
 
-    const MEMINFO: &str = "MemTotal:       31940392 kB\nMemFree:         4301760 kB\nMemAvailable:    8422604 kB\nBuffers:              32 kB\n";
+    const MEMINFO: &str = "MemTotal:       31940392 kB\nMemFree:         5241268 kB\nMemAvailable:    8496172 kB\nBuffers:              24 kB\nCached:          3082136 kB\nSwapCached:        11044 kB\nActive:          3948476 kB\nInactive:        7195836 kB\nActive(anon):    3800932 kB\nInactive(anon):  4556868 kB\nSwapTotal:      31939580 kB\nSwapFree:          18316 kB\nDirty:              4788 kB\nAnonPages:       8065940 kB\nMapped:           939048 kB\n";
 
     #[test]
     fn meminfo_converts_kib_to_bytes() {
@@ -223,14 +228,22 @@ mod tests {
             parse_meminfo(MEMINFO),
             Some(MemInfo {
                 total: 31_940_392 * 1024,
-                available: 8_422_604 * 1024
+                available: 8_496_172 * 1024,
+                anon_pages: 8_065_940 * 1024,
             })
         );
     }
 
     #[test]
-    fn meminfo_without_available_is_rejected() {
-        assert_eq!(parse_meminfo("MemTotal: 100 kB\nMemFree: 50 kB\n"), None);
+    fn meminfo_missing_a_field_is_rejected() {
+        assert_eq!(
+            parse_meminfo("MemTotal: 100 kB\nMemFree: 50 kB\nAnonPages: 10 kB\n"),
+            None
+        );
+        assert_eq!(
+            parse_meminfo("MemTotal: 100 kB\nMemAvailable: 50 kB\n"),
+            None
+        );
     }
 
     #[test]

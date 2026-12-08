@@ -73,12 +73,29 @@ kill_until = "kill_threshold"
 #   compressible data in zram, a large disk swap), PSI is what catches the thrashing.
 # - A [swap]/[zram] warning only fires while RAM is below its warn level, unless
 #   warn_independently = true. Without that flag it requires a [ram] warn level.
+#   While RAM is low, the RAM warning is the one sent; swap/zram levels crossed with it are
+#   appended to it ("RAM free 2.95 GB < limit 3.00 GB; ZRAM free 0.00% < limit 5.00%").
 
 [ram]
 warn_min_free_percent = 10.0          # Warn = Signal to start saving your work (desktop notification)
 kill_min_free_percent = 5.0           # Kill = Start killing until this is met
 # warn_min_free_bytes   = "1500MB"    # Bytes override percent
 # kill_min_free_bytes   = "800MB"     # Bytes override percent
+
+# What the percentages above are a percentage of (byte limits ignore this):
+#   "user_mem"  (default) MemAvailable + AnonPages, as earlyoom. Kernel memory (the zram
+#               pool, slab, GPU buffers) isn't counted, so the base shrinks as it grows:
+#               the same percentage fires LATER (fewer bytes) on a busy machine.
+#               earlyoom's -m 10 is kill_min_free_percent = 10.0 here.
+#   "mem_total" MemTotal: fixed, so 5% is always the same number of bytes.
+# `ram-sentinel --check-config` prints what each level is in bytes right now.
+# percent_base = "user_mem"
+#
+# Sizing: with swap full, MemAvailable still counts reclaimable slab (SReclaimable) and
+# the file cache of running programs, which the kernel may not free fast enough. In a
+# drill on a 32 GB machine the kernel OOM killer fired with MemAvailable at ~1.03 GB, of
+# which ~0.93 GB was SReclaimable. Keep the kill level comfortably above
+# SReclaimable + a few hundred MB, as measured under pressure (grep SReclaimable /proc/meminfo).
 
 [zram]
 # ZRAM is compressed RAM used as swap. Enable if you use zram-generator, zram-tools, or similar.

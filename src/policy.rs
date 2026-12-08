@@ -1,7 +1,7 @@
 //! Pure decision logic: given a snapshot of the system, warn, kill, or do nothing.
 
-use crate::config::{KillUntil, MemoryLimits, RuntimeContext, Threshold};
-use crate::procfs::PsiTotals;
+use crate::config::{KillUntil, MemoryLimits, PercentBase, RuntimeContext, Threshold};
+use crate::procfs::{MemInfo, PsiTotals};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -49,14 +49,32 @@ impl PsiPressure {
 
 /// A threshold that was crossed. For RAM/swap/zram `observed` is what's free;
 /// for PSI it's the stall percentage.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Breach {
     pub metric: Metric,
     pub observed: f64,
     pub threshold: f64,
     pub unit: Unit,
     /// Set for PSI breaches.
+    #[serde(rename = "psi_signal", skip_serializing_if = "Option::is_none")]
     pub signal: Option<PsiSignal>,
+}
+
+/// A warning to send. A RAM warning carries the swap/zram warn levels crossed with it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Warning {
+    pub breach: Breach,
+    /// Swap, then zram.
+    pub context: [Option<Breach>; 2],
+}
+
+impl Warning {
+    fn alone(breach: Breach) -> Self {
+        Warning {
+            breach,
+            context: [None; 2],
+        }
+    }
 }
 
 /// Free and total bytes of a memory pool.
@@ -72,6 +90,17 @@ impl Usage {
             return 100.0;
         }
         self.free as f64 / self.total as f64 * 100.0
+    }
+}
+
+/// RAM as the policy sees it: free is `MemAvailable`, total is the configured percent base.
+pub fn ram_usage(m: MemInfo, base: PercentBase) -> Usage {
+    Usage {
+        free: m.available,
+        total: match base {
+            PercentBase::UserMem => m.available.saturating_add(m.anon_pages),
+            PercentBase::MemTotal => m.total,
+        },
     }
 }
 
@@ -91,7 +120,7 @@ pub struct Snapshot {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Verdict {
     Normal,
-    Warn(Breach),
+    Warn(Warning),
     Kill {
         breach: Breach,
         target_free_bytes: u64,
@@ -99,7 +128,9 @@ pub enum Verdict {
 }
 
 /// Kills: RAM (gated by swap/zram, see [`swap_gates_met`]) → PSI. Warnings: a RAM kill held back
-/// by the gate → swap → zram → RAM → PSI. Any kill beats any warning.
+/// by the gate → RAM → swap/zram set to `warn_independently` → PSI. Any kill beats any warning.
+/// A RAM warning carries the swap/zram warn levels crossed with it as context: RAM is what the
+/// user can act on, and a full swap alone says little (survivors' pages stay swapped out).
 ///
 /// Swap and zram never kill on their own: a full swap with RAM to spare isn't an emergency, and
 /// a kill can't empty it anyway (survivors' swapped pages stay put). Their kill levels instead
@@ -131,27 +162,25 @@ pub fn evaluate(ctx: &RuntimeContext, snap: &Snapshot) -> Verdict {
         };
     }
 
-    if let Some(breach) = held_ram_kill {
-        return Verdict::Warn(breach);
-    }
-    let ram_warn = ram.and_then(|(l, u)| l.warn.and_then(|t| crossed(Metric::Ram, t, u)));
-    // Checked before RAM: "RAM is low and swap is nearly full too" says more than RAM alone.
-    for (metric, limits, usage) in [
+    let pools = [
         (Metric::Swap, ctx.swap, snap.swap),
         (Metric::Zram, ctx.zram, snap.zram),
-    ] {
-        let (Some(limits), Some(usage)) = (limits, usage) else {
-            continue;
-        };
-        if usage.total == 0 || (!limits.warn_independently && ram_warn.is_none()) {
-            continue;
-        }
-        if let Some(breach) = limits.warn.and_then(|t| crossed(metric, t, usage)) {
-            return Verdict::Warn(breach);
-        }
-    }
+    ]
+    .map(|(metric, limits, usage)| {
+        let (limits, usage) = limits.zip(usage)?;
+        let breach = limits.warn.and_then(|t| crossed(metric, t, usage))?;
+        (usage.total > 0).then_some((breach, limits.warn_independently))
+    });
+    let ram_warn = held_ram_kill
+        .or_else(|| ram.and_then(|(l, u)| l.warn.and_then(|t| crossed(Metric::Ram, t, u))));
     if let Some(breach) = ram_warn {
-        return Verdict::Warn(breach);
+        return Verdict::Warn(Warning {
+            breach,
+            context: pools.map(|p| p.map(|(b, _)| b)),
+        });
+    }
+    if let Some((breach, _)) = pools.into_iter().flatten().find(|&(_, alone)| alone) {
+        return Verdict::Warn(Warning::alone(breach));
     }
     if let (Some(psi), Some(reading)) = (ctx.psi, snap.psi)
         && !snap.psi_warn_latched
@@ -159,7 +188,7 @@ pub fn evaluate(ctx: &RuntimeContext, snap: &Snapshot) -> Verdict {
         && let pressure = reading.get(psi.warn_signal)
         && pressure > max as f64
     {
-        return Verdict::Warn(psi_breach(pressure, max, psi.warn_signal));
+        return Verdict::Warn(Warning::alone(psi_breach(pressure, max, psi.warn_signal)));
     }
 
     Verdict::Normal
@@ -174,13 +203,13 @@ fn swap_gates_met(ctx: &RuntimeContext, snap: &Snapshot) -> bool {
         (Metric::Zram, ctx.zram, snap.zram),
     ]
     .into_iter()
-    .all(|(metric, limits, usage)| {
-        match (limits.and_then(|l| l.kill), usage) {
+    .all(
+        |(metric, limits, usage)| match (limits.and_then(|l| l.kill), usage) {
             (None, _) | (Some(_), None) => true,
             (Some(_), Some(u)) if u.total == 0 => true,
             (Some(t), Some(u)) => crossed(metric, t, u).is_some(),
-        }
-    })
+        },
+    )
 }
 
 fn crossed(metric: Metric, threshold: Threshold, usage: Usage) -> Option<Breach> {
@@ -324,7 +353,7 @@ mod tests {
     #[test]
     fn warn_between_levels_and_normal_above() {
         assert!(
-            matches!(evaluate(&ctx(MINE), &ram(GB * 3 / 2)), Verdict::Warn(b) if b.metric == Metric::Ram)
+            matches!(evaluate(&ctx(MINE), &ram(GB * 3 / 2)), Verdict::Warn(w) if w.breach.metric == Metric::Ram)
         );
         assert_eq!(evaluate(&ctx(MINE), &ram(3 * GB)), Verdict::Normal);
     }
@@ -371,7 +400,7 @@ mod tests {
         ));
         // A latched kill falls back to the warning, which can itself be latched.
         assert!(
-            matches!(evaluate(&c, &psi(true, false)), Verdict::Warn(b) if b.metric == Metric::Psi)
+            matches!(evaluate(&c, &psi(true, false)), Verdict::Warn(w) if w.breach.metric == Metric::Psi)
         );
         assert_eq!(evaluate(&c, &psi(true, true)), Verdict::Normal);
         // The latches only cover PSI: memory pools still kill.
@@ -395,7 +424,7 @@ mod tests {
             ..Default::default()
         };
         // High `some` only warns; kill waits for `full`, even though its limit is lower.
-        let Verdict::Warn(b) = evaluate(&c, &at(90.0, 20.0)) else {
+        let Verdict::Warn(Warning { breach: b, .. }) = evaluate(&c, &at(90.0, 20.0)) else {
             panic!()
         };
         assert_eq!((b.observed, b.signal), (90.0, Some(PsiSignal::Some)));
@@ -443,17 +472,57 @@ mod tests {
         };
         assert_eq!(evaluate(&ctx(MINE), &snap), Verdict::Normal);
         let independent = MINE.replace("[zram]\n", "[zram]\nwarn_independently = true\n");
-        assert!(
-            matches!(evaluate(&ctx(&independent), &snap), Verdict::Warn(b) if b.metric == Metric::Zram && b.unit == Unit::Percent)
+        let Verdict::Warn(w) = evaluate(&ctx(&independent), &snap) else {
+            panic!()
+        };
+        assert_eq!(
+            (w.breach.metric, w.breach.unit),
+            (Metric::Zram, Unit::Percent)
         );
-        // With RAM low too, the zram warning is the one reported.
+        // With RAM low too, RAM is reported and the zram breach rides along, in either mode.
         let snap = Snapshot {
             ram: usage(GB * 3 / 2),
             ..snap
         };
-        assert!(
-            matches!(evaluate(&ctx(MINE), &snap), Verdict::Warn(b) if b.metric == Metric::Zram)
+        for c in [ctx(MINE), ctx(&independent)] {
+            let Verdict::Warn(w) = evaluate(&c, &snap) else {
+                panic!()
+            };
+            assert_eq!(w.breach.metric, Metric::Ram);
+            assert_eq!(
+                w.context.map(|b| b.map(|b| b.metric)),
+                [None, Some(Metric::Zram)]
+            );
+        }
+    }
+
+    #[test]
+    fn ram_percent_base_follows_config() {
+        let m = MemInfo {
+            total: 32 * GB,
+            available: GB,
+            anon_pages: 15 * GB,
+        };
+        assert_eq!(ram_usage(m, PercentBase::MemTotal).total, 32 * GB);
+        assert_eq!(ram_usage(m, PercentBase::UserMem).total, 16 * GB);
+        // 5% of a 16 GB base is 0.8 GB: 1 GB available is above it; of MemTotal (1.6 GB) it's below.
+        let c = |base| {
+            ctx(&format!(
+                "[ram]\nkill_min_free_percent = 5.0\npercent_base = \"{base}\"\n"
+            ))
+        };
+        let snap = |base| Snapshot {
+            ram: Some(ram_usage(m, base)),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate(&c("user_mem"), &snap(PercentBase::UserMem)),
+            Verdict::Normal
         );
+        assert!(matches!(
+            evaluate(&c("mem_total"), &snap(PercentBase::MemTotal)),
+            Verdict::Kill { .. }
+        ));
     }
 
     const GATED: &str = "[ram]\nwarn_min_free_bytes = \"2000MB\"\nkill_min_free_bytes = \"1000MB\"\n\
@@ -471,7 +540,7 @@ mod tests {
         // Full swap alone never kills.
         assert_eq!(evaluate(&c, &at(8 * GB, 0, 0)), Verdict::Normal);
         // RAM critical but zram still has room: held back, reported as a RAM warning at the kill level.
-        let Verdict::Warn(b) = evaluate(&c, &at(GB / 2, 0, 16 * GB)) else {
+        let Verdict::Warn(Warning { breach: b, .. }) = evaluate(&c, &at(GB / 2, 0, 16 * GB)) else {
             panic!()
         };
         assert_eq!((b.metric, b.threshold), (Metric::Ram, GB as f64));

@@ -106,7 +106,7 @@ struct Envelope<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{Metric, PsiSignal, Unit};
+    use crate::policy::{Breach, Metric, PsiSignal, Unit};
 
     fn json(event: &Event) -> serde_json::Value {
         let line = Envelope {
@@ -153,9 +153,38 @@ mod tests {
             threshold: 85.0,
             unit: Unit::Percent,
             psi_signal: Some(PsiSignal::Some),
+            context: &[],
         };
         assert_eq!(e.to_string(), "Memory pressure 92.00% > limit 85.00%");
         assert_eq!(json(&e)["metric"], "psi");
         assert_eq!(json(&e)["psi_signal"], "some");
+        assert_eq!(json(&e)["context"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn ram_warning_carries_swap_context() {
+        let zram = Breach {
+            metric: Metric::Zram,
+            observed: 0.5,
+            threshold: 5.0,
+            unit: Unit::Percent,
+            signal: None,
+        };
+        let e = Event::Warn {
+            metric: Metric::Ram,
+            observed: 2_950_000_000.0,
+            threshold: 3_000_000_000.0,
+            unit: Unit::Bytes,
+            psi_signal: None,
+            context: &[None, Some(zram)],
+        };
+        assert_eq!(
+            e.to_string(),
+            "RAM free 2.95 GB < limit 3.00 GB; ZRAM free 0.50% < limit 5.00%"
+        );
+        assert_eq!(
+            json(&e)["context"],
+            serde_json::json!([{"metric": "zram", "observed": 0.5, "threshold": 5.0, "unit": "percent"}])
+        );
     }
 }
